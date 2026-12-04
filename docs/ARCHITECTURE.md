@@ -438,3 +438,47 @@ stops citing them, because other moves may still cite them.
 | The agent never submits, or the model refuses | The move is marked `failed`; GET retries it until `MAX_EXPLAIN_ATTEMPTS`. |
 | Benchmark (SPY, sector ETF) unavailable | The move is recorded without that context. |
 | Chat model fails or returns nothing | `502 chat_failed`; no session or history is written for that turn. |
+
+## Scaling
+
+The service is built for one process and a handful of users. This section covers what holds
+up with hundreds of users, what breaks first, and what to change.
+
+### What scales already
+
+* **Investigation cost grows with distinct moves, not users.** Each (ticker, day) is
+  investigated once and stored; the hundredth person looking at NVDA pays nothing, so the
+  cost per user falls as usage concentrates on popular tickers.
+* **Reads are cheap.** The moves view, ticker list, usage report and reopened chats are
+  SQLite reads with no model calls, and safe to poll.
+* **Chat is one model call per question** (about $0.01–0.03), with retrieval done in code.
+
+### What breaks first
+
+| Order | Limit | Effect at hundreds of users |
+|---|---|---|
+| 1 | No users or accounts | Every chat is visible in everyone's History; anyone can start paid investigations; no per-user or daily spend cap (the `model_calls` ledger has the data, nothing enforces it). |
+| 2 | Background work in one process | `EXPLAIN_CONCURRENCY` (3) investigations at a time, roughly 250–300 moves an hour; a backlog builds, a restart drops queued work, and the in-flight guard is per process, so several server processes would investigate the same move twice. |
+| 3 | SQLite | One writer at a time: many concurrent investigations and chats writing risk "database is locked" errors. |
+| 4 | Blocking `GET /tickers/{ticker}` | Holds a server thread for minutes; a few at once can starve FastAPI's thread pool and stall every request. |
+| 5 | External limits | OpenRouter rate limits and credit reservation for in-flight requests; Exa rate limits; yfinance is unofficial and gets throttled or blocked at volume. |
+| 6 | Polling | Each open page polls every 3 seconds while investigations run; fine for hundreds, wasteful beyond. |
+
+### What to change, in order
+
+1. **Accounts:** per-user chat history; per-user and global daily spend caps checked against
+   the ledger before an investigation or chat starts; rate limits on both.
+2. **Postgres and a job queue** (a Postgres-backed queue or Redis) with separate worker
+   processes. Claiming a move becomes one atomic update
+   (`UPDATE movements SET status = 'investigating' WHERE id = ? AND status = 'pending'`), so
+   any number of workers can run without duplicate work, and queued work survives restarts.
+3. **Retire the blocking GET** in favour of the queued `POST /investigate`, and replace
+   polling with server-sent events.
+4. **Paid data sources:** a market-data feed instead of yfinance; higher OpenRouter and Exa
+   limits.
+5. **Share work across tickers and users:** explain a market-wide day (S&P 500 moved as much
+   as the stock) once and reuse it for every ticker that moved with it; investigate popular
+   tickers after the close, before anyone asks.
+
+None of this changes the core design (signal sources, the evidence ledger and ranking, cached
+explanations, retrieval-based chat); it is infrastructure underneath it.

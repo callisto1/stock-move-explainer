@@ -322,8 +322,9 @@ Environment variables or `.env` (see `.env.example`):
 * Explanations come from a model reading search results. Citations are checked, but the
   reasoning can still be wrong; an evaluation set of moves with known causes is the next
   thing to build.
-* No authentication or rate limiting. The in-flight guard is per process, so several server
-  processes could still explain the same move twice.
+* No authentication or rate limiting, and background work runs in one process. See
+  [Scaling](docs/ARCHITECTURE.md#scaling) for what breaks with hundreds of users and what
+  to change.
 * Long documents (10-Ks, earnings call transcripts) are not a signal source yet. A
   document-store source using PageIndex-style tree search would let the agent cite pages of
   filings next to news.
