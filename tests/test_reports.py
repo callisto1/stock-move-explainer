@@ -1,0 +1,183 @@
+from datetime import date
+
+import pytest
+
+from stock_explainer.config import Settings
+from stock_explainer.domain import (
+    CompanyProfile,
+    EvidenceItem,
+    Explanation,
+    MovementStatus,
+    PriceBar,
+    PrimaryDriver,
+    SourceType,
+)
+from stock_explainer.explainer.agent import ExplanationError
+from stock_explainer.prices import PriceService
+from stock_explainer.reports import ReportService
+from stock_explainer.storage import Repository
+from tests.fakes import FakeExplainer, FakePriceProvider
+
+TODAY = date(2026, 3, 13)
+
+# Mon 2 .. Fri 13 March 2026. NVDA moves +5% on the 4th, -3% on the 10th, +2.5% on the 12th.
+NVDA_CLOSES = {
+    2: 100.0,
+    3: 100.0,
+    4: 105.0,
+    5: 105.5,
+    6: 105.0,
+    9: 105.0,
+    10: 101.85,
+    11: 102.0,
+    12: 104.55,
+    13: 104.0,
+}
+SPY_CLOSES = {
+    2: 500.0,
+    3: 500.0,
+    4: 505.0,
+    5: 505.0,
+    6: 505.0,
+    9: 505.0,
+    10: 490.0,
+    11: 490.0,
+    12: 490.0,
+    13: 490.0,
+}
+
+
+def bars(closes: dict[int, float]) -> list[PriceBar]:
+    return [PriceBar(date(2026, 3, d), c, c, c, c, 1) for d, c in closes.items()]
+
+
+@pytest.fixture
+def provider():
+    p = FakePriceProvider()
+    p.add("NVDA", bars(NVDA_CLOSES), CompanyProfile("NVDA", "NVIDIA", "Technology", "Semis"))
+    p.add("SPY", bars(SPY_CLOSES))
+    return p  # no XLK data: the sector benchmark is unavailable
+
+
+def make_service(tmp_path, provider, explainer, **settings):
+    repo = Repository(tmp_path / "t.db")
+    settings = Settings(**{"move_threshold_pct": 2.0, "max_moves_explained": 10, **settings})
+    return ReportService(
+        settings, repo, PriceService(repo, provider, today=lambda: TODAY), explainer
+    )
+
+
+def test_report_detects_moves_with_market_context_and_explains_them(tmp_path, provider):
+    explainer = FakeExplainer()
+    service = make_service(tmp_path, provider, explainer)
+
+    report = service.build_report("NVDA", date(2026, 3, 2), date(2026, 3, 13))
+
+    assert report.company.name == "NVIDIA"
+    assert [(m.date.day, round(m.pct_change, 1)) for m in report.movements] == [
+        (4, 5.0),
+        (10, -3.0),
+        (12, 2.5),
+    ]
+    assert report.movements[0].market_pct_change == pytest.approx(1.0)
+    assert report.movements[0].sector_pct_change is None
+    assert all(m.status is MovementStatus.EXPLAINED for m in report.movements)
+    assert [b.date.day for b in report.prices][0] == 2  # previous-close padding not returned
+    # The agent saw the market move for that day.
+    assert explainer.contexts[0].market_pct_change == pytest.approx(1.0)
+
+
+def test_explanations_are_cached_between_requests(tmp_path, provider):
+    explainer = FakeExplainer()
+    service = make_service(tmp_path, provider, explainer)
+    service.build_report("NVDA", date(2026, 3, 2), date(2026, 3, 13))
+
+    service.build_report("NVDA", date(2026, 3, 2), date(2026, 3, 13))
+
+    assert len(explainer.contexts) == 3
+
+
+def test_only_the_largest_moves_are_explained_per_request(tmp_path, provider):
+    explainer = FakeExplainer()
+    service = make_service(tmp_path, provider, explainer, max_moves_explained=2)
+
+    report = service.build_report("NVDA", date(2026, 3, 2), date(2026, 3, 13))
+
+    statuses = {m.date.day: m.status for m in report.movements}
+    assert statuses == {
+        4: MovementStatus.EXPLAINED,
+        10: MovementStatus.EXPLAINED,
+        12: MovementStatus.PENDING,
+    }
+
+
+def test_failed_explanation_is_recorded_and_retried_next_time(tmp_path, provider):
+    failing = FakeExplainer(error=ExplanationError("agent gave up"))
+    service = make_service(tmp_path, provider, failing)
+
+    report = service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4))
+
+    [movement] = report.movements
+    assert movement.status is MovementStatus.FAILED
+    assert movement.error == "agent gave up"
+
+    service._explainer = FakeExplainer()
+    [movement] = service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4)).movements
+    assert movement.status is MovementStatus.EXPLAINED
+
+
+def test_unexpected_explainer_errors_do_not_fail_the_report(tmp_path, provider):
+    service = make_service(tmp_path, provider, FakeExplainer(error=RuntimeError("boom")))
+
+    [movement] = service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4)).movements
+
+    assert movement.status is MovementStatus.FAILED
+    assert "boom" in movement.error
+
+
+def test_refresh_re_explains_moves_that_already_have_explanations(tmp_path, provider):
+    explainer = FakeExplainer()
+    service = make_service(tmp_path, provider, explainer)
+    service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4))
+
+    explainer.explanation = Explanation("New view", PrimaryDriver.MACRO, [], ["exa"])
+    report = service.refresh("NVDA", date(2026, 3, 4), date(2026, 3, 4))
+
+    assert report.movements[0].explanation.summary == "New view"
+    assert len(explainer.contexts) == 2
+
+
+def test_raising_the_threshold_hides_smaller_stored_moves(tmp_path, provider):
+    make_service(tmp_path, provider, FakeExplainer()).build_report(
+        "NVDA", date(2026, 3, 2), date(2026, 3, 13)
+    )
+
+    stricter = make_service(tmp_path, provider, FakeExplainer(), move_threshold_pct=4.0)
+    report = stricter.build_report("NVDA", date(2026, 3, 2), date(2026, 3, 13))
+
+    assert [m.date.day for m in report.movements] == [4]
+    assert report.threshold_pct == 4.0
+
+
+def test_window_with_no_moves_has_empty_movements(tmp_path, provider):
+    service = make_service(tmp_path, provider, FakeExplainer())
+
+    report = service.build_report("NVDA", date(2026, 3, 5), date(2026, 3, 9))
+
+    assert report.movements == []
+    assert len(report.prices) == 3
+
+
+def test_explained_evidence_is_persisted(tmp_path, provider):
+    explainer = FakeExplainer()
+    explainer.explanation = Explanation(
+        "Beat",
+        PrimaryDriver.COMPANY,
+        [FakeExplainer.ranked(EvidenceItem(SourceType.NEWS, "exa", "https://n", "Beat"))],
+        ["exa"],
+    )
+    service = make_service(tmp_path, provider, explainer)
+
+    [movement] = service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4)).movements
+
+    assert movement.explanation.evidence[0].item.uri == "https://n"
