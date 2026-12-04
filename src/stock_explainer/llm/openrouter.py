@@ -134,7 +134,10 @@ class OpenRouterProvider:
             **body,
         }
         response = self._post_with_retries(payload, timeout_seconds)
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError as error:
+            raise ModelError("OpenRouter returned a response that is not JSON") from error
         if "error" in data:  # errors can also arrive with a 200
             raise ModelError(f"OpenRouter error: {data['error'].get('message', data['error'])}")
         if not data.get("choices"):

@@ -39,8 +39,8 @@ class EvidenceLedger:
         """Finds evidence by id or by exact URI. Anything else was not seen, so it is
         rejected: this is what stops the agent citing made-up articles."""
         ref = ref.strip()
-        if ref in self._by_id:
-            return self._by_id[ref]
+        if ref.upper() in self._by_id:
+            return self._by_id[ref.upper()]
         evidence_id = self._id_by_uri.get(ref)
         return self._by_id[evidence_id] if evidence_id else None
 
@@ -58,6 +58,8 @@ def rank_findings(
     """
     best: dict[str, tuple[float, int, Category, str, EvidenceItem]] = {}
     for position, entry in enumerate(findings.get("evidence") or []):
+        if not isinstance(entry, dict):
+            continue
         item = ledger.resolve(str(entry.get("ref", "")))
         if item is None:
             logger.info("Dropping evidence with unknown ref %r", entry.get("ref"))

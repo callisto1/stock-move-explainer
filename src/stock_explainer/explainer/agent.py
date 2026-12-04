@@ -65,7 +65,19 @@ class ExplainerAgent:
                 (c for c in turn.tool_calls if c.name == SUBMIT_FINDINGS_TOOL.name), None
             )
             if submission is not None:
-                return rank_findings(submission.arguments, ledger, consulted)
+                problem = _submission_problem(submission.arguments)
+                if problem is None:
+                    return rank_findings(submission.arguments, ledger, consulted)
+                # A truncated or malformed submission must not be stored as an answer.
+                conversation.add_tool_results(
+                    [ToolResult(submission.id, problem, is_error=True)]
+                    + [
+                        ToolResult(c.id, "Not run: submit_findings was invalid.", is_error=True)
+                        for c in turn.tool_calls
+                        if c is not submission
+                    ]
+                )
+                continue
             if turn.stop is StopReason.PAUSED:
                 continue  # a provider-run tool is still working
             if not turn.tool_calls:
@@ -126,6 +138,14 @@ class ExplainerAgent:
         return ToolResult(
             call.id, _format_evidence(list(zip(ids, items, strict=True))) or "No results."
         )
+
+
+def _submission_problem(arguments: dict[str, Any]) -> str | None:
+    if not str(arguments.get("summary") or "").strip():
+        return "submit_findings needs a non-empty summary. Call it again, keeping it short."
+    if not isinstance(arguments.get("evidence"), list):
+        return "submit_findings needs an evidence list (it may be empty)."
+    return None
 
 
 def _note(consulted: list[str], source_name: str) -> None:
