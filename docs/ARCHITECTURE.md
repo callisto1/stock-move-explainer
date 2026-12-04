@@ -14,7 +14,7 @@ flowchart TB
     subgraph services["Services"]
         direction LR
         reports["ReportService<br/>detect, select, claim, explain"]
-        chat["ChatService<br/>tool loop over stored data"]
+        chat["ChatService<br/>retrieval + one model call"]
         prices["PriceService<br/>range-aware price cache"]
     end
 
@@ -50,7 +50,6 @@ flowchart TB
     client --> api
     api --> reports
     api --> chat
-    chat -->|analyze_ticker| reports
     reports --> prices
     reports -->|one move at a time| agent
     agent --> signals
@@ -78,7 +77,7 @@ flowchart TB
 | **EvidenceLedger / rank_findings** (`explainer/ledger.py`) | The trust boundary. Gives every piece of evidence the agent sees an id (`E1`, `E2`, …), resolves the agent's citations against it, drops anything it never saw, ranks by score, caps at 10. | none |
 | **Signal sources** (`signals/`) | Everything that can explain a move. Each one either pushes evidence before the agent starts (`collect`) or offers tools during the run (`tools`). All of them produce `EvidenceItem`s. | Exa, model providers |
 | **Model providers** (`llm/`) | A provider-neutral conversation: start with system prompt, messages and tools, then `step()`, `add_tool_results()`, `add_user_message()`. Each adapter keeps the history in its own wire format and maps stop reasons. | OpenRouter, Anthropic |
-| **ChatService** (`chat.py`) | Questions about stored data, on its own model (`CHAT_PROVIDER`, `CHAT_MODEL`; an OpenAI model through OpenRouter by default): a tool loop with read-only database tools plus `analyze_ticker`, final answer through `submit_answer`, citations checked against stored evidence, session history. | `Repository`, `ReportService`, `ModelProvider` |
+| **ChatService** (`chat.py`, `chat_context.py`) | Questions about stored data, answered with one model call on its own model (`CHAT_PROVIDER`, `CHAT_MODEL`; an OpenAI model through OpenRouter by default). Retrieval happens in code: the focused or mentioned tickers' stored moves and top evidence, or a full-text search when no ticker is named. Evidence is labelled `C1`, `C2`, … and the model cites labels through `submit_answer`; code maps them back to stored evidence. Never starts an investigation. | `Repository`, `ModelProvider` |
 | **Repository** (`storage.py`) | All SQL. Opens a short-lived connection per operation, so one instance is safe across FastAPI's worker threads. Migrates older databases on start. | SQLite |
 | **Settings** (`config.py`) | Every tunable value, read from environment variables or `.env`. The move threshold lives here on purpose, not in the API. | none |
 
@@ -194,6 +193,12 @@ erDiagram
         TEXT error
         INTEGER failed_attempts
         TEXT explained_at
+        TEXT explanation_usage
+        REAL total_cost_usd
+    }
+    movement_search {
+        TEXT content
+        INTEGER movement_id
     }
     evidence_items {
         INTEGER id PK
@@ -229,6 +234,7 @@ erDiagram
     movements ||--o{ movement_evidence : "ranked by"
     evidence_items ||--o{ movement_evidence : "cited in"
     chat_sessions ||--o{ chat_messages : "contains"
+    movements ||--o| movement_search : "indexed as"
 ```
 
 * `movements` is unique per `(ticker, date)`. Its `status` moves through
@@ -239,8 +245,13 @@ erDiagram
   stored once. The ranking belongs to the link (`movement_evidence`), not to the article.
 * `price_coverage` is one contiguous range per ticker, ending yesterday at the latest, so
   today's bar is always fetched again.
-* Chat stores only the user's message and the final answer per turn, not the tool calls in
-  between.
+* `movement_search` is an FTS5 full-text index over each explained move's summary and
+  evidence, rebuilt for a move whenever it is (re-)explained and backfilled when an older
+  database is opened. Chat uses it for questions that name no ticker.
+* `explanation_usage` holds the tokens and cost of the investigation behind the current
+  explanation; `total_cost_usd` accumulates every attempt.
+* Chat stores only the user's question and the final answer per turn, not the retrieved
+  context, which is rebuilt for every question.
 
 ## Request flows
 

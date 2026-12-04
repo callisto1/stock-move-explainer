@@ -125,6 +125,9 @@ The response has the same shape every time; `counts` always describes the moves 
   request, or today's move while the session may still be open); or `failed`, with the
   reason in `error`. A failed move is retried by later requests until it has failed
   `MAX_EXPLAIN_ATTEMPTS` times (3); after that only `refresh` tries again.
+* `explanation.usage` is what the investigation cost (tokens, cached tokens, dollars as
+  reported by OpenRouter); `total_cost_usd` adds up every attempt, failed ones and
+  refreshes included. The ticker list and report also show totals.
 * `rank` 1 is the most relevant evidence. `source.type` is `news`, `market_data`,
   `document` or `model_analysis` (a specialist model's opinion).
 
@@ -143,11 +146,17 @@ signal source. If re-explaining fails, the previous explanation is kept and `err
 
 `{"message": "Why did NVDA drop on Nov 20?", "ticker": "NVDA", "session_id": null}` returns
 `{"session_id", "answer", "citations": [{"ticker", "date", "rank", "category", "title",
-"uri", "source_type"}]}`. Send `session_id` back to continue. The model answers through
-read-only tools over the database, and can analyse a ticker that has not been analysed yet.
-Chat has its own model (`CHAT_PROVIDER`, `CHAT_MODEL`): an OpenAI model through OpenRouter by
-default, separate from the Claude model that investigates moves.
-Citations that do not match stored evidence are dropped.
+"uri", "source_type"}], "model", "usage"}`. Send `session_id` back to continue.
+
+Chat answers **only from stored data, with one model call per question**. Code first picks
+the relevant stored moves and evidence from SQLite: the focused ticker, tickers named in the
+question (by symbol or company name), or for questions about no ticker, a full-text search
+over move summaries and evidence. The model then answers once, citing evidence labels from
+that context; citations that do not match stored evidence are dropped. Chat never starts an
+investigation: if a ticker is not stored or a move is not explained yet, the answer says so.
+A typical question costs about $0.01–0.03. Chat has its own model (`CHAT_PROVIDER`,
+`CHAT_MODEL`): an OpenAI model through OpenRouter by default, separate from the Claude
+model that investigates moves.
 
 ### Errors
 
@@ -205,6 +214,13 @@ truncated submission and asks again. It keeps only references to evidence the ag
 actually shown, so made-up articles never reach a response. It then ranks by score (not list
 order), removes duplicates and keeps the top 10.
 
+**Cost control.** Every model call records its tokens and cost (OpenRouter reports the dollar
+amount), metered per investigation and per chat answer and stored with each move. Claude
+calls use prompt caching: each agent turn re-reads earlier turns at about a tenth of the
+input price, and tool definitions are identical across moves so they are cached too.
+Measured on the same two NVDA moves, caching cut the cost of an investigation by 20–30%;
+most of the remaining cost is the model's output.
+
 **Storage and caching.** SQLite holds prices with the range already fetched, moves, evidence
 (unique by URI, shared across moves), the ranked links between them, and chat history.
 Today's bar (by the New York date) is always fetched again. New price segments overlap the
@@ -260,6 +276,9 @@ Environment variables or `.env` (see `.env.example`):
   thing to build.
 * No authentication or rate limiting. The in-flight guard is per process, so several server
   processes could still explain the same move twice.
+* Long documents (10-Ks, earnings call transcripts) are not a signal source yet. A
+  document-store source using PageIndex-style tree search would let the agent cite pages of
+  filings next to news.
 * Specialist answers are stored only when the agent cites them; otherwise the consultation
   appears only in `sources_consulted`.
 * One sector ETF per sector, no peer group yet; a fixed threshold rather than one scaled to
