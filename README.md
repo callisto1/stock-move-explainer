@@ -6,6 +6,16 @@ how the market and sector moved that day, and the views of specialist models. Ex
 are stored in SQLite, so every move is investigated once and later queries, including the
 chat endpoint, build on what has already been found.
 
+## The brief, mapped
+
+| Requirement | Where |
+|---|---|
+| 1. Ticker → historical prices | `prices.py`: yfinance, adjusted daily bars, cached in SQLite |
+| 2. Define and detect major moves | `movements.py`: close-to-close ≥ `MOVE_THRESHOLD_PCT` (2%), plus market and sector context |
+| 3. Relevant news: company, industry, macro | `explainer/` agent with `signals/`: Exa news search, market/sector comparison, specialist models; each piece of evidence is categorised `company`, `industry` or `macro` and ranked |
+| 4a. Endpoint for all stock and news data, with filters | `GET /tickers/{ticker}` (window, direction, driver, category, relevance) |
+| 4b. Usable chat endpoint | `POST /chat`, with sessions and citations checked against stored evidence |
+
 ## Quick start
 
 Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
@@ -26,6 +36,8 @@ Or open <http://127.0.0.1:8000/docs> for the interactive API docs.
 
 The first request for a ticker explains each large move (several agent runs in parallel), so
 it can take a few minutes. Repeating the request returns the stored results immediately.
+For scale: explaining NVDA's 18 moves over 30 days took about two minutes and roughly $1.50
+of OpenRouter credit with the default model.
 
 ## Tests
 
@@ -70,7 +82,7 @@ The response always has the same shape. Abridged:
     "status": "explained", "error": null,
     "explanation": {
       "summary": "…", "primary_driver": "industry",
-      "sources_consulted": ["market_context", "web_search", "exa", "specialist:semis_analyst"],
+      "sources_consulted": ["market_context", "exa", "specialist:semis_analyst"],
       "evidence": [{
         "rank": 1, "relevance_score": 0.9, "category": "industry", "rationale": "…",
         "source": {"type": "news", "name": "exa", "title": "…", "uri": "https://…",
@@ -173,14 +185,15 @@ its own `provider` and `model`. Through OpenRouter that can be any model it serv
 including your own fine-tunes. One example ships: a semiconductor analyst.
 
 Specialists give opinions, not facts, so:
-* their answers are stored as `model_analysis` evidence, clearly labelled in the response;
+* when the agent cites one, it is stored as `model_analysis` evidence, clearly labelled in
+  the response;
 * URLs they mention are kept as unverified metadata, never turned into news evidence;
 * they cannot call tools or other models (depth one), have a timeout, and a failure is
   reported to the orchestrator, which carries on without them.
 
 ### Ranking and trust
 
-The agent finishes by calling a strict `submit_findings` tool: a summary, a primary driver,
+The agent finishes by calling a `submit_findings` tool: a summary, a primary driver,
 and evidence references with a category, a 0–1 relevance score and a one-line rationale.
 Code then:
 
