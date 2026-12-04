@@ -18,6 +18,7 @@ from stock_explainer.llm import (
     ToolResult,
     ToolSpec,
 )
+from stock_explainer.prices import market_today
 from stock_explainer.reports import ReportService
 from stock_explainer.storage import Repository
 from stock_explainer.tickers import normalize_ticker
@@ -25,6 +26,8 @@ from stock_explainer.tickers import normalize_ticker
 logger = logging.getLogger(__name__)
 
 MAX_CHAT_TURNS = 8
+# Earlier messages replayed to the model; older ones are dropped to bound prompt size.
+MAX_HISTORY_MESSAGES = 20
 TODAY_PLACEHOLDER = "{today}"
 
 SYSTEM_PROMPT = """\
@@ -136,7 +139,7 @@ class ChatService:
         provider: ModelProvider,
         repository: Repository,
         reports: ReportService,
-        today=date.today,
+        today=market_today,
     ):
         self._settings = settings
         self._provider = provider
@@ -145,27 +148,32 @@ class ChatService:
         self._today = today
 
     def ask(self, message: str, session_id: str | None, ticker: str | None) -> ChatAnswer:
-        if session_id is None:
-            session_id = uuid.uuid4().hex
-            self._repository.create_chat_session(session_id)
-        elif not self._repository.chat_session_exists(session_id):
-            raise ChatSessionNotFoundError(session_id)
+        history: list[tuple[str, str]] = []
+        if session_id is not None:
+            if not self._repository.chat_session_exists(session_id):
+                raise ChatSessionNotFoundError(session_id)
+            stored = self._repository.get_chat_messages(session_id)[-MAX_HISTORY_MESSAGES:]
+            history = [(m["role"], m["content"]) for m in stored]
+            if history and history[0][0] != "user":
+                history = history[1:]  # replayed history must start with a user turn
 
         user_text = (
             message if not ticker else f"[Ticker in focus: {normalize_ticker(ticker)}]\n{message}"
         )
-        history = [
-            (m["role"], m["content"]) for m in self._repository.get_chat_messages(session_id)
-        ]
         try:
             raw_answer = self._run([*history, ("user", user_text)])
         except ModelError as error:
             raise ChatError(str(error)) from error
-
-        citations = self._resolve_citations(raw_answer.get("citations") or [])
         answer = str(raw_answer.get("answer") or "").strip()
-        # Only the question and the final answer are kept; tool calls within a turn are not
-        # needed to continue the conversation.
+        if not answer:
+            raise ChatError("The model returned an empty answer")
+        citations = self._resolve_citations(raw_answer.get("citations") or [])
+
+        # Sessions and history are written only after a successful turn. Only the question
+        # and the final answer are kept; tool calls within a turn are not needed later.
+        if session_id is None:
+            session_id = uuid.uuid4().hex
+            self._repository.create_chat_session(session_id)
         self._repository.append_chat_messages(
             session_id,
             [{"role": "user", "content": user_text}, {"role": "assistant", "content": answer}],

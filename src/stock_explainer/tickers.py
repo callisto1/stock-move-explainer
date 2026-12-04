@@ -9,7 +9,9 @@ class InvalidTickerError(ValueError):
 
 
 def normalize_ticker(raw: str) -> str:
-    ticker = raw.strip().upper()
+    stripped = raw.strip()
+    # Check before upper-casing: str.upper() folds some non-ASCII letters (ß -> SS).
+    ticker = stripped.upper() if stripped.isascii() else ""
     if not _TICKER_PATTERN.match(ticker):
         raise InvalidTickerError(f"'{raw}' is not a valid ticker symbol")
     return ticker
