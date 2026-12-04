@@ -719,7 +719,69 @@ async function loadUsage() {
   }
 }
 
+// --- resizable chat column -------------------------------------------------------------
+
+const CHAT_WIDTH_KEY = "stock-move-explainer.chat-width";
+const CHAT_MIN = 300;
+const MOVES_MIN = 360; // keep the moves panel usable
+const DEFAULT_CHAT_WIDTH = 480;
+
+function setChatWidth(px, save = true) {
+  const layout = document.querySelector(".layout");
+  const sidebar = document.querySelector(".sidebar").getBoundingClientRect().width;
+  const max = Math.max(CHAT_MIN, layout.getBoundingClientRect().width - sidebar - MOVES_MIN - 7);
+  const width = Math.round(Math.min(Math.max(px, CHAT_MIN), max));
+  layout.style.setProperty("--chat-width", `${width}px`);
+  const resizer = $("chat-resizer");
+  resizer.setAttribute("aria-valuenow", String(width));
+  resizer.setAttribute("aria-valuemin", String(CHAT_MIN));
+  resizer.setAttribute("aria-valuemax", String(Math.round(max)));
+  if (save) localStorage.setItem(CHAT_WIDTH_KEY, String(width));
+  return width;
+}
+
+function currentChatWidth() {
+  return document.querySelector(".chat").getBoundingClientRect().width;
+}
+
+function initChatResizer() {
+  const resizer = $("chat-resizer");
+  const saved = Number(localStorage.getItem(CHAT_WIDTH_KEY));
+  setChatWidth(saved || DEFAULT_CHAT_WIDTH, false);
+
+  resizer.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    resizer.setPointerCapture(event.pointerId);
+    resizer.classList.add("dragging");
+    document.body.classList.add("resizing");
+  });
+  resizer.addEventListener("pointermove", (event) => {
+    if (!resizer.hasPointerCapture(event.pointerId)) return;
+    const right = document.querySelector(".layout").getBoundingClientRect().right;
+    setChatWidth(right - event.clientX);
+  });
+  const stop = (event) => {
+    if (resizer.hasPointerCapture(event.pointerId)) resizer.releasePointerCapture(event.pointerId);
+    resizer.classList.remove("dragging");
+    document.body.classList.remove("resizing");
+  };
+  resizer.addEventListener("pointerup", stop);
+  resizer.addEventListener("pointercancel", stop);
+  resizer.addEventListener("dblclick", () => setChatWidth(DEFAULT_CHAT_WIDTH));
+  resizer.addEventListener("keydown", (event) => {
+    const step = event.shiftKey ? 80 : 24;
+    if (event.key === "ArrowLeft") setChatWidth(currentChatWidth() + step); // chat grows leftwards
+    else if (event.key === "ArrowRight") setChatWidth(currentChatWidth() - step);
+    else return;
+    event.preventDefault();
+  });
+  // Keep the width within bounds when the window shrinks.
+  window.addEventListener("resize", () => setChatWidth(currentChatWidth(), false));
+}
+
 // --- wiring ----------------------------------------------------------------------------
+
+initChatResizer();
 
 $("usage-open").addEventListener("click", () => {
   $("usage-dialog").showModal();
