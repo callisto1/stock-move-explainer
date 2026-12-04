@@ -1,0 +1,152 @@
+from datetime import date
+
+import pytest
+
+from stock_explainer.domain import (
+    Category,
+    CompanyProfile,
+    DetectedMove,
+    EvidenceItem,
+    Explanation,
+    MovementStatus,
+    PriceBar,
+    PrimaryDriver,
+    RankedEvidence,
+    SourceType,
+)
+from stock_explainer.storage import Repository
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return Repository(tmp_path / "test.db")
+
+
+def move(day: int, pct: float) -> DetectedMove:
+    return DetectedMove(date(2026, 3, day), 100.0, 100.0 + pct, pct)
+
+
+def news(uri: str, title: str = "headline") -> EvidenceItem:
+    return EvidenceItem(SourceType.NEWS, "exa", uri, title, "2026-03-03", "excerpt")
+
+
+def explanation(*items: EvidenceItem) -> Explanation:
+    return Explanation(
+        summary="Earnings beat",
+        primary_driver=PrimaryDriver.COMPANY,
+        evidence=[
+            RankedEvidence(i + 1, 0.9 - i * 0.1, Category.COMPANY, "why", item)
+            for i, item in enumerate(items)
+        ],
+        sources_consulted=["exa"],
+    )
+
+
+def test_prices_round_trip_in_date_order(repo):
+    bars = [
+        PriceBar(date(2026, 3, 3), 1, 2, 0.5, 1.5, 10),
+        PriceBar(date(2026, 3, 2), 1, 2, 0.5, 1.2, 10),
+    ]
+    repo.upsert_prices("NVDA", bars)
+
+    stored = repo.get_prices("NVDA", date(2026, 3, 1), date(2026, 3, 31))
+
+    assert [b.date.day for b in stored] == [2, 3]
+    assert repo.get_prices("AMD", date(2026, 3, 1), date(2026, 3, 31)) == []
+
+
+def test_coverage_is_none_until_set(repo):
+    assert repo.get_coverage("NVDA") is None
+
+    repo.set_coverage("NVDA", date(2026, 1, 1), date(2026, 3, 1))
+
+    assert repo.get_coverage("NVDA") == (date(2026, 1, 1), date(2026, 3, 1))
+
+
+def test_new_movement_is_pending_without_explanation(repo):
+    repo.upsert_movement("NVDA", move(3, 4.2), -0.3, 1.1, 2.0)
+
+    [stored] = repo.list_movements("NVDA", date(2026, 3, 1), date(2026, 3, 31), 2.0)
+
+    assert stored.status is MovementStatus.PENDING
+    assert stored.explanation is None
+    assert stored.market_pct_change == -0.3
+
+
+def test_saved_explanation_comes_back_ranked(repo):
+    movement_id = repo.upsert_movement("NVDA", move(3, 4.2), None, None, 2.0)
+
+    repo.save_explanation(movement_id, explanation(news("https://a"), news("https://b")))
+
+    stored = repo.get_movement("NVDA", date(2026, 3, 3))
+    assert stored.status is MovementStatus.EXPLAINED
+    assert [e.rank for e in stored.explanation.evidence] == [1, 2]
+    assert [e.item.uri for e in stored.explanation.evidence] == ["https://a", "https://b"]
+    assert stored.explanation.sources_consulted == ["exa"]
+
+
+def test_re_detecting_a_move_keeps_its_explanation(repo):
+    movement_id = repo.upsert_movement("NVDA", move(3, 4.2), None, None, 2.0)
+    repo.save_explanation(movement_id, explanation(news("https://a")))
+
+    same_id = repo.upsert_movement("NVDA", move(3, 4.2), 0.1, 0.2, 2.0)
+
+    assert same_id == movement_id
+    stored = repo.get_movement("NVDA", date(2026, 3, 3))
+    assert stored.status is MovementStatus.EXPLAINED
+    assert stored.market_pct_change == 0.1
+
+
+def test_evidence_shared_by_two_moves_is_stored_once(repo):
+    first = repo.upsert_movement("NVDA", move(3, 4.2), None, None, 2.0)
+    second = repo.upsert_movement("NVDA", move(4, -3.0), None, None, 2.0)
+
+    repo.save_explanation(first, explanation(news("https://shared", "v1")))
+    repo.save_explanation(second, explanation(news("https://shared", "v2")))
+
+    movements = repo.list_movements("NVDA", date(2026, 3, 1), date(2026, 3, 31), 2.0)
+    titles = [m.explanation.evidence[0].item.title for m in movements]
+    assert titles == ["v2", "v2"]
+
+
+def test_list_movements_hides_moves_below_the_current_threshold(repo):
+    repo.upsert_movement("NVDA", move(3, 2.5), None, None, 2.0)
+    repo.upsert_movement("NVDA", move(4, -5.0), None, None, 2.0)
+
+    stored = repo.list_movements("NVDA", date(2026, 3, 1), date(2026, 3, 31), 3.0)
+
+    assert [m.date.day for m in stored] == [4]
+
+
+def test_failed_movement_records_error(repo):
+    movement_id = repo.upsert_movement("NVDA", move(3, 4.2), None, None, 2.0)
+
+    repo.mark_failed(movement_id, "agent timed out")
+
+    stored = repo.get_movement("NVDA", date(2026, 3, 3))
+    assert stored.status is MovementStatus.FAILED
+    assert stored.error == "agent timed out"
+
+
+def test_company_upsert_replaces_profile(repo):
+    repo.upsert_company(CompanyProfile("NVDA", "Nvidia", None, None))
+    repo.upsert_company(CompanyProfile("NVDA", "NVIDIA Corp", "Technology", "Semiconductors"))
+
+    assert repo.get_company("NVDA") == CompanyProfile(
+        "NVDA", "NVIDIA Corp", "Technology", "Semiconductors"
+    )
+
+
+def test_chat_messages_round_trip_in_order(repo):
+    repo.create_chat_session("s1")
+    repo.append_chat_messages(
+        "s1",
+        [{"role": "user", "content": "hi"}, {"role": "assistant", "content": [{"t": 1}]}],
+    )
+
+    assert repo.chat_session_exists("s1")
+    assert not repo.chat_session_exists("s2")
+    assert repo.get_chat_messages("s1") == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [{"t": 1}]},
+    ]

@@ -1,0 +1,381 @@
+"""SQLite persistence for prices, moves, evidence and chat history."""
+
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+from stock_explainer.domain import (
+    Category,
+    CompanyProfile,
+    DetectedMove,
+    EvidenceItem,
+    Explanation,
+    Movement,
+    MovementStatus,
+    PriceBar,
+    PrimaryDriver,
+    RankedEvidence,
+    SourceType,
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS companies (
+    ticker TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    sector TEXT,
+    industry TEXT
+);
+
+CREATE TABLE IF NOT EXISTS prices (
+    ticker TEXT NOT NULL,
+    date TEXT NOT NULL,
+    open REAL NOT NULL,
+    high REAL NOT NULL,
+    low REAL NOT NULL,
+    close REAL NOT NULL,
+    volume INTEGER NOT NULL,
+    PRIMARY KEY (ticker, date)
+);
+
+-- The single contiguous date range already fetched for a ticker.
+CREATE TABLE IF NOT EXISTS price_coverage (
+    ticker TEXT PRIMARY KEY,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS movements (
+    id INTEGER PRIMARY KEY,
+    ticker TEXT NOT NULL,
+    date TEXT NOT NULL,
+    pct_change REAL NOT NULL,
+    market_pct_change REAL,
+    sector_pct_change REAL,
+    threshold_pct REAL NOT NULL,
+    status TEXT NOT NULL,
+    summary TEXT,
+    primary_driver TEXT,
+    sources_consulted TEXT,
+    error TEXT,
+    explained_at TEXT,
+    UNIQUE (ticker, date)
+);
+
+CREATE TABLE IF NOT EXISTS evidence_items (
+    id INTEGER PRIMARY KEY,
+    source_type TEXT NOT NULL,
+    source_name TEXT NOT NULL,
+    uri TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    published_at TEXT,
+    excerpt TEXT,
+    metadata TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS movement_evidence (
+    movement_id INTEGER NOT NULL REFERENCES movements(id) ON DELETE CASCADE,
+    evidence_id INTEGER NOT NULL REFERENCES evidence_items(id),
+    rank INTEGER NOT NULL,
+    relevance_score REAL NOT NULL,
+    category TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    PRIMARY KEY (movement_id, evidence_id)
+);
+
+CREATE TABLE IF NOT EXISTS chat_sessions (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL
+);
+"""
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+class Repository:
+    """Thin data-access layer. Opens a short-lived connection per operation, so one
+    instance is safe to share across FastAPI's worker threads."""
+
+    def __init__(self, database_path: Path | str):
+        self._database_path = str(database_path)
+        Path(self._database_path).parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as conn:
+            conn.executescript(SCHEMA)
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self._database_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            with conn:  # commits on success, rolls back on error
+                yield conn
+        finally:
+            conn.close()
+
+    # --- companies -------------------------------------------------------------
+
+    def upsert_company(self, profile: CompanyProfile) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO companies (ticker, name, sector, industry) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(ticker) DO UPDATE SET name = excluded.name, "
+                "sector = excluded.sector, industry = excluded.industry",
+                (profile.ticker, profile.name, profile.sector, profile.industry),
+            )
+
+    def get_company(self, ticker: str) -> CompanyProfile | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM companies WHERE ticker = ?", (ticker,)).fetchone()
+        if row is None:
+            return None
+        return CompanyProfile(row["ticker"], row["name"], row["sector"], row["industry"])
+
+    # --- prices ----------------------------------------------------------------
+
+    def upsert_prices(self, ticker: str, bars: list[PriceBar]) -> None:
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO prices (ticker, date, open, high, low, close, volume) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (ticker, b.date.isoformat(), b.open, b.high, b.low, b.close, b.volume)
+                    for b in bars
+                ],
+            )
+
+    def get_prices(self, ticker: str, start: date, end: date) -> list[PriceBar]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM prices WHERE ticker = ? AND date BETWEEN ? AND ? ORDER BY date",
+                (ticker, start.isoformat(), end.isoformat()),
+            ).fetchall()
+        return [
+            PriceBar(
+                date.fromisoformat(r["date"]),
+                r["open"],
+                r["high"],
+                r["low"],
+                r["close"],
+                r["volume"],
+            )
+            for r in rows
+        ]
+
+    def get_coverage(self, ticker: str) -> tuple[date, date] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT start_date, end_date FROM price_coverage WHERE ticker = ?", (ticker,)
+            ).fetchone()
+        if row is None:
+            return None
+        return date.fromisoformat(row["start_date"]), date.fromisoformat(row["end_date"])
+
+    def set_coverage(self, ticker: str, start: date, end: date) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO price_coverage (ticker, start_date, end_date) "
+                "VALUES (?, ?, ?)",
+                (ticker, start.isoformat(), end.isoformat()),
+            )
+
+    # --- movements -------------------------------------------------------------
+
+    def upsert_movement(
+        self,
+        ticker: str,
+        move: DetectedMove,
+        market_pct_change: float | None,
+        sector_pct_change: float | None,
+        threshold_pct: float,
+    ) -> int:
+        """Records a detected move. An existing row keeps its explanation."""
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO movements (ticker, date, pct_change, market_pct_change, "
+                "sector_pct_change, threshold_pct, status) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(ticker, date) DO UPDATE SET pct_change = excluded.pct_change, "
+                "market_pct_change = excluded.market_pct_change, "
+                "sector_pct_change = excluded.sector_pct_change",
+                (
+                    ticker,
+                    move.date.isoformat(),
+                    move.pct_change,
+                    market_pct_change,
+                    sector_pct_change,
+                    threshold_pct,
+                    MovementStatus.PENDING.value,
+                ),
+            )
+            row = conn.execute(
+                "SELECT id FROM movements WHERE ticker = ? AND date = ?",
+                (ticker, move.date.isoformat()),
+            ).fetchone()
+        return int(row["id"])
+
+    def list_movements(
+        self, ticker: str, start: date, end: date, min_abs_pct: float
+    ) -> list[Movement]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM movements WHERE ticker = ? AND date BETWEEN ? AND ? "
+                "AND ABS(pct_change) >= ? ORDER BY date",
+                (ticker, start.isoformat(), end.isoformat(), min_abs_pct),
+            ).fetchall()
+            return [self._movement_from_row(conn, row) for row in rows]
+
+    def get_movement(self, ticker: str, day: date) -> Movement | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM movements WHERE ticker = ? AND date = ?",
+                (ticker, day.isoformat()),
+            ).fetchone()
+            return self._movement_from_row(conn, row) if row else None
+
+    def save_explanation(self, movement_id: int, explanation: Explanation) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM movement_evidence WHERE movement_id = ?", (movement_id,))
+            for ranked in explanation.evidence:
+                evidence_id = self._upsert_evidence_item(conn, ranked.item)
+                conn.execute(
+                    "INSERT OR REPLACE INTO movement_evidence (movement_id, evidence_id, rank, "
+                    "relevance_score, category, rationale) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        movement_id,
+                        evidence_id,
+                        ranked.rank,
+                        ranked.relevance_score,
+                        ranked.category.value,
+                        ranked.rationale,
+                    ),
+                )
+            conn.execute(
+                "UPDATE movements SET status = ?, summary = ?, primary_driver = ?, "
+                "sources_consulted = ?, error = NULL, explained_at = ? WHERE id = ?",
+                (
+                    MovementStatus.EXPLAINED.value,
+                    explanation.summary,
+                    explanation.primary_driver.value,
+                    json.dumps(explanation.sources_consulted),
+                    _now(),
+                    movement_id,
+                ),
+            )
+
+    def mark_failed(self, movement_id: int, error: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE movements SET status = ?, error = ? WHERE id = ?",
+                (MovementStatus.FAILED.value, error, movement_id),
+            )
+
+    @staticmethod
+    def _upsert_evidence_item(conn: sqlite3.Connection, item: EvidenceItem) -> int:
+        conn.execute(
+            "INSERT INTO evidence_items (source_type, source_name, uri, title, published_at, "
+            "excerpt, metadata) VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(uri) DO UPDATE SET title = excluded.title, "
+            "published_at = COALESCE(excluded.published_at, evidence_items.published_at), "
+            "excerpt = COALESCE(excluded.excerpt, evidence_items.excerpt), "
+            "metadata = excluded.metadata",
+            (
+                item.source_type.value,
+                item.source_name,
+                item.uri,
+                item.title,
+                item.published_at,
+                item.excerpt,
+                json.dumps(item.metadata, sort_keys=True),
+            ),
+        )
+        row = conn.execute("SELECT id FROM evidence_items WHERE uri = ?", (item.uri,)).fetchone()
+        return int(row["id"])
+
+    @staticmethod
+    def _movement_from_row(conn: sqlite3.Connection, row: sqlite3.Row) -> Movement:
+        status = MovementStatus(row["status"])
+        explanation = None
+        if status is MovementStatus.EXPLAINED:
+            evidence_rows = conn.execute(
+                "SELECT me.*, e.source_type, e.source_name, e.uri, e.title, e.published_at, "
+                "e.excerpt, e.metadata FROM movement_evidence me "
+                "JOIN evidence_items e ON e.id = me.evidence_id "
+                "WHERE me.movement_id = ? ORDER BY me.rank",
+                (row["id"],),
+            ).fetchall()
+            explanation = Explanation(
+                summary=row["summary"],
+                primary_driver=PrimaryDriver(row["primary_driver"]),
+                evidence=[_ranked_evidence_from_row(r) for r in evidence_rows],
+                sources_consulted=json.loads(row["sources_consulted"] or "[]"),
+            )
+        return Movement(
+            id=row["id"],
+            ticker=row["ticker"],
+            date=date.fromisoformat(row["date"]),
+            pct_change=row["pct_change"],
+            market_pct_change=row["market_pct_change"],
+            sector_pct_change=row["sector_pct_change"],
+            threshold_pct=row["threshold_pct"],
+            status=status,
+            explanation=explanation,
+            error=row["error"],
+        )
+
+    # --- chat ------------------------------------------------------------------
+
+    def create_chat_session(self, session_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO chat_sessions (id, created_at) VALUES (?, ?)", (session_id, _now())
+            )
+
+    def chat_session_exists(self, session_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute("SELECT 1 FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
+        return row is not None
+
+    def append_chat_messages(self, session_id: str, messages: list[dict[str, Any]]) -> None:
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT INTO chat_messages (session_id, role, content) VALUES (?, ?, ?)",
+                [(session_id, m["role"], json.dumps(m["content"])) for m in messages],
+            )
+
+    def get_chat_messages(self, session_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT role, content FROM chat_messages WHERE session_id = ? ORDER BY id",
+                (session_id,),
+            ).fetchall()
+        return [{"role": r["role"], "content": json.loads(r["content"])} for r in rows]
+
+
+def _ranked_evidence_from_row(row: sqlite3.Row) -> RankedEvidence:
+    return RankedEvidence(
+        rank=row["rank"],
+        relevance_score=row["relevance_score"],
+        category=Category(row["category"]),
+        rationale=row["rationale"],
+        item=EvidenceItem(
+            source_type=SourceType(row["source_type"]),
+            source_name=row["source_name"],
+            uri=row["uri"],
+            title=row["title"],
+            published_at=row["published_at"],
+            excerpt=row["excerpt"],
+            metadata=json.loads(row["metadata"]),
+        ),
+    )
