@@ -7,9 +7,9 @@ through them. The [README](../README.md) covers setup and the API contract.
 
 ```mermaid
 flowchart TB
-    client(["Client: curl, demo script, /docs"])
+    client(["Clients: web UI at /, curl, demo script, /docs"])
 
-    api["HTTP API · api/<br/>validation, filters, error envelope"]
+    api["HTTP API · api/<br/>validation, filters, error envelope<br/>serves the web UI"]
 
     subgraph services["Services"]
         direction LR
@@ -55,7 +55,7 @@ flowchart TB
     reports -->|one move at a time| agent
     agent --> signals
     agent --> providers
-    chat --> providers
+    chat -->|chat model, OpenAI by default| providers
     spec -.->|complete_json| providers
     reports --> repo
     chat --> repo
@@ -69,6 +69,7 @@ flowchart TB
 
 | Component | Owns | Talks to |
 |---|---|---|
+| **Web UI** (`web/`) | One static page (HTML, CSS, JavaScript; no build step) served at `/`. Lists stored tickers (`GET /tickers`), fetches new ones (`GET /tickers/{ticker}`) and chats (`POST /chat`). Model output is HTML-escaped before display and only `http(s)` links are clickable. | HTTP API |
 | **HTTP API** (`api/`) | Routes, parameter validation, the window (`lookback_days` or `start`/`end`), filters, the response models and the `{"error": …}` envelope. No business logic. | `ReportService`, `ChatService` |
 | **ReportService** (`reports.py`) | One ticker report: fetch prices, detect moves, record them with market and sector context, choose which moves to explain, reserve them, run the agent for each in a thread pool, store results. | `PriceService`, `detect_moves`, `ExplainerAgent`, `Repository` |
 | **PriceService** (`prices.py`) | Daily bars and company profiles. Keeps one contiguous cached date range per ticker, fetches only the missing edges (with a week of overlap), refetches everything if the provider re-based adjusted prices, and always refetches today's bar. | yfinance, `Repository` |
@@ -77,16 +78,20 @@ flowchart TB
 | **EvidenceLedger / rank_findings** (`explainer/ledger.py`) | The trust boundary. Gives every piece of evidence the agent sees an id (`E1`, `E2`, …), resolves the agent's citations against it, drops anything it never saw, ranks by score, caps at 10. | none |
 | **Signal sources** (`signals/`) | Everything that can explain a move. Each one either pushes evidence before the agent starts (`collect`) or offers tools during the run (`tools`). All of them produce `EvidenceItem`s. | Exa, model providers |
 | **Model providers** (`llm/`) | A provider-neutral conversation: start with system prompt, messages and tools, then `step()`, `add_tool_results()`, `add_user_message()`. Each adapter keeps the history in its own wire format and maps stop reasons. | OpenRouter, Anthropic |
-| **ChatService** (`chat.py`) | Questions about stored data: a tool loop with read-only database tools plus `analyze_ticker`, final answer through `submit_answer`, citations checked against stored evidence, session history. | `Repository`, `ReportService`, `ModelProvider` |
+| **ChatService** (`chat.py`) | Questions about stored data, on its own model (`CHAT_PROVIDER`, `CHAT_MODEL`; an OpenAI model through OpenRouter by default): a tool loop with read-only database tools plus `analyze_ticker`, final answer through `submit_answer`, citations checked against stored evidence, session history. | `Repository`, `ReportService`, `ModelProvider` |
 | **Repository** (`storage.py`) | All SQL. Opens a short-lived connection per operation, so one instance is safe across FastAPI's worker threads. Migrates older databases on start. | SQLite |
 | **Settings** (`config.py`) | Every tunable value, read from environment variables or `.env`. The move threshold lives here on purpose, not in the API. | none |
 
 ### Wiring
 
 `api/app.py:build_services` builds everything once at start-up: the repository, the price
-service, one orchestrator provider, the signal sources (specialists get their own providers
-through a factory), the agent, the report service and the chat service. Tests build the same
-objects with fakes (`tests/fakes.py`), which is why no test needs a network or a key.
+service, one orchestrator provider, one chat provider, the signal sources (specialists get
+their own providers through a factory), the agent, the report service and the chat service,
+and logs which model each role uses. Tests build the same objects with fakes
+(`tests/fakes.py`), which is why no test needs a network or a key.
+
+`GET /tickers` (no symbol) is the one read-only endpoint: a summary of every stored ticker
+from a single SQL query. It never fetches prices or runs the agent.
 
 ## Extension points
 

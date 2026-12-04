@@ -12,7 +12,7 @@ chat, build on what has already been found.
 | 2. Define and detect major moves | `movements.py`: close-to-close change ≥ `MOVE_THRESHOLD_PCT` (2%), with market and sector context |
 | 3. News: company, industry, macro | `explainer/` agent using `signals/`: Exa news search, market/sector comparison, specialist models. Evidence is categorised and ranked |
 | 4a. Stock and news data, with filters | `GET /tickers/{ticker}` |
-| 4b. Chat | `POST /chat`, with sessions and checked citations |
+| 4b. Chat | `POST /chat`, with sessions and checked citations, plus a web UI at `/` |
 
 ## Run it
 
@@ -24,9 +24,14 @@ cp .env.example .env        # set OPENROUTER_API_KEY and EXA_API_KEY
 uv run uvicorn stock_explainer.main:app
 ```
 
-In another terminal, `uv run python scripts/demo.py NVDA --lookback 30` prints the moves with
-their top evidence and asks the chat endpoint two questions. Interactive API docs are at
-<http://127.0.0.1:8000/docs>.
+Then open <http://127.0.0.1:8000/>. The page lists the tickers already stored (cached price
+range, moves explained, pending and failed), lets you fetch a new one, and has a chat panel
+over the stored findings, with sources shown under each answer. Clicking a ticker focuses the
+chat on it.
+
+Alternatively, `uv run python scripts/demo.py NVDA --lookback 30` prints the moves with their
+top evidence and asks the chat endpoint two questions in the terminal. Interactive API docs
+are at <http://127.0.0.1:8000/docs>.
 
 A request explains at most `MAX_MOVES_EXPLAINED` (10) not-yet-explained moves, largest first,
 a few in parallel; the rest come back `pending` and are explained by the next request. NVDA
@@ -37,6 +42,9 @@ asking again returns the stored results immediately and makes no model calls.
 ### Example requests
 
 ```bash
+# Tickers already stored, with their cached range and move counts (reads the database only)
+curl -s "http://127.0.0.1:8000/tickers"
+
 # Prices, moves and explanations for the last 30 days
 curl -s "http://127.0.0.1:8000/tickers/NVDA?lookback_days=30"
 
@@ -120,6 +128,12 @@ The response has the same shape every time; `counts` always describes the moves 
 * `rank` 1 is the most relevant evidence. `source.type` is `news`, `market_data`,
   `document` or `model_analysis` (a specialist model's opinion).
 
+### `GET /tickers`
+
+Every ticker already stored: company, cached price range, move counts by status (at the
+current threshold) and when a move was last explained. Reads the database only; nothing is
+fetched or explained. The UI's ticker list uses it.
+
 ### `POST /tickers/{ticker}/refresh`
 
 Re-explains every move in the window (same window parameters), for example after adding a
@@ -131,6 +145,8 @@ signal source. If re-explaining fails, the previous explanation is kept and `err
 `{"session_id", "answer", "citations": [{"ticker", "date", "rank", "category", "title",
 "uri", "source_type"}]}`. Send `session_id` back to continue. The model answers through
 read-only tools over the database, and can analyse a ticker that has not been analysed yet.
+Chat has its own model (`CHAT_PROVIDER`, `CHAT_MODEL`): an OpenAI model through OpenRouter by
+default, separate from the Claude model that investigates moves.
 Citations that do not match stored evidence are dropped.
 
 ### Errors
@@ -207,6 +223,7 @@ Environment variables or `.env` (see `.env.example`):
 | `EXA_API_KEY` | needed for news with OpenRouter |
 | `ORCHESTRATOR_MODEL` | `anthropic/claude-opus-5.5` (OpenRouter) or `claude-opus-5-5` (Anthropic) |
 | `ORCHESTRATOR_EFFORT` | `medium` |
+| `CHAT_PROVIDER` / `CHAT_MODEL` | `openrouter` / `openai/gpt-6.2-sol` |
 | `MOVE_THRESHOLD_PCT` | `2.0` |
 | `DEFAULT_LOOKBACK_DAYS` / `MAX_LOOKBACK_DAYS` | `90` / `730` |
 | `MAX_MOVES_EXPLAINED` / `EXPLAIN_CONCURRENCY` / `MAX_EXPLAIN_ATTEMPTS` | `10` / `3` / `3` |
