@@ -302,6 +302,33 @@ class ChatResponse(BaseModel):
     usage: UsageOut | None
 
 
+class ChatSessionOut(BaseModel):
+    id: str
+    title: str = Field(description="The chat's first question.")
+    created_at: str
+    updated_at: str
+    messages: int
+
+
+class ChatSessionListOut(BaseModel):
+    sessions: list[ChatSessionOut]
+
+
+class ChatMessageOut(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+    ticker: str | None = Field(description="Ticker in focus when a question was asked.")
+    citations: list[CitationOut]
+    model: str | None
+    usage: UsageOut | None
+    created_at: str | None
+
+
+class ChatSessionDetailOut(BaseModel):
+    session_id: str
+    messages: list[ChatMessageOut]
+
+
 class ErrorBody(BaseModel):
     code: str
     message: str

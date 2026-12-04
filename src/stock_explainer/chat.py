@@ -13,18 +13,17 @@ from datetime import date
 
 from stock_explainer.chat_context import ChatContext, build_chat_context, mentioned_tickers
 from stock_explainer.config import Settings
-from stock_explainer.domain import Category, SourceType
+from stock_explainer.domain import Category, ChatMessage, ChatSessionSummary, SourceType
 from stock_explainer.llm import ModelError, ModelProvider, StopReason, ToolSpec
 from stock_explainer.llm.usage import Usage, metering
 from stock_explainer.prices import market_today
-from stock_explainer.storage import Repository
+from stock_explainer.storage import FOCUS_PREFIX, Repository
 from stock_explainer.tickers import normalize_ticker
 
 logger = logging.getLogger(__name__)
 
 # Earlier messages replayed to the model; older ones are dropped to bound prompt size.
 MAX_HISTORY_MESSAGES = 20
-FOCUS_PREFIX = "[Ticker in focus: "
 
 SYSTEM_PROMPT = """\
 You answer questions about why stocks moved. Each question comes with context retrieved \
@@ -108,7 +107,7 @@ class ChatService:
             if not self._repository.chat_session_exists(session_id):
                 raise ChatSessionNotFoundError(session_id)
             stored = self._repository.get_chat_messages(session_id)[-MAX_HISTORY_MESSAGES:]
-            history = [(m["role"], m["content"]) for m in stored]
+            history = [(m.role, m.content) for m in stored]
             while history and history[0][0] != "user":
                 history = history[1:]  # replayed history must start with a user turn
 
@@ -134,17 +133,34 @@ class ChatService:
                 raise ChatError(str(error)) from error
         citations = _resolve_citations(citation_ids, context)
 
-        # Sessions and history are written only after a successful turn. History keeps the
-        # question and the answer; the retrieved context is rebuilt for every question.
+        # Sessions and history are written only after a successful turn. Each turn keeps the
+        # question, the answer and its citations and cost, so a reopened chat shows exactly
+        # what was answered; the retrieved context is rebuilt for every new question.
+        usage = meter.total if meter.total.calls else None
         if session_id is None:
             session_id = uuid.uuid4().hex
-            self._repository.create_chat_session(session_id)
-        self._repository.append_chat_messages(
+            self._repository.create_chat_session(session_id, title=message)
+        self._repository.append_chat_turn(
             session_id,
-            [{"role": "user", "content": user_text}, {"role": "assistant", "content": answer}],
+            user_text,
+            answer,
+            [citation_to_dict(c) for c in citations],
+            usage,
+            self._provider.model,
         )
-        usage = meter.total if meter.total.calls else None
         return ChatAnswer(session_id, answer, citations, self._provider.model, usage)
+
+    def list_sessions(self, limit: int = 50) -> list[ChatSessionSummary]:
+        return self._repository.list_chat_sessions(limit)
+
+    def get_session(self, session_id: str) -> list[ChatMessage]:
+        if not self._repository.chat_session_exists(session_id):
+            raise ChatSessionNotFoundError(session_id)
+        return self._repository.get_chat_messages(session_id)
+
+    def delete_session(self, session_id: str) -> None:
+        if not self._repository.delete_chat_session(session_id):
+            raise ChatSessionNotFoundError(session_id)
 
     def _answer(self, messages: list[tuple[str, str]]) -> tuple[str, list[str]]:
         """Exactly one model call."""
@@ -171,6 +187,26 @@ class ChatService:
         last_question = next((text for role, text in reversed(history) if role == "user"), "")
         stored = self._repository.list_ticker_summaries(self._settings.move_threshold_pct)
         return mentioned_tickers(last_question, stored)
+
+
+def citation_to_dict(citation: Citation) -> dict:
+    return {
+        "ticker": citation.ticker,
+        "date": citation.date.isoformat(),
+        "rank": citation.rank,
+        "category": citation.category.value,
+        "title": citation.title,
+        "uri": citation.uri,
+        "source_type": citation.source_type.value,
+    }
+
+
+def split_focus(question: str) -> tuple[str | None, str]:
+    """Separates the focus marker stored with a question from the question itself."""
+    if question.startswith(FOCUS_PREFIX) and "]\n" in question:
+        marker, text = question.split("]\n", 1)
+        return marker.removeprefix(FOCUS_PREFIX), text
+    return None, question
 
 
 def _resolve_citations(citation_ids: list[str], context: ChatContext) -> list[Citation]:

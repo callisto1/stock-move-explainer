@@ -493,3 +493,44 @@ def test_todays_pending_move_says_the_session_may_be_open():
 
     assert MovementOut.from_domain(move, None, 0.0, today=today).pending_reason == "session_open"
     assert MovementOut.from_domain(move, None, 0.0, investigating=True).pending_reason is None
+
+
+# --- saved chats -----------------------------------------------------------------------
+
+
+def test_saved_chats_are_listed_and_reopened_with_their_sources(client, model):
+    client.get("/tickers/NVDA", params={"start": "2026-03-02"})
+    model.queue(answer("An earnings beat.", ["C1"]), answer("Mostly company news."))
+    first = client.post(
+        "/chat", json={"message": "Why did NVDA jump in March?", "ticker": "NVDA"}
+    ).json()
+    client.post("/chat", json={"message": "Company or market?", "session_id": first["session_id"]})
+    calls_before = len(model.snapshots)
+
+    [session] = client.get("/chat/sessions").json()["sessions"]
+    detail = client.get(f"/chat/sessions/{first['session_id']}").json()
+
+    assert len(model.snapshots) == calls_before  # reopening never calls a model
+    assert session["id"] == first["session_id"]
+    assert session["title"] == "Why did NVDA jump in March?"
+    assert session["messages"] == 4
+    roles = [(m["role"], m["content"]) for m in detail["messages"]]
+    assert roles == [
+        ("user", "Why did NVDA jump in March?"),
+        ("assistant", "An earnings beat."),
+        ("user", "Company or market?"),
+        ("assistant", "Mostly company news."),
+    ]
+    assert detail["messages"][0]["ticker"] == "NVDA"
+    assert detail["messages"][1]["citations"] == first["citations"]
+    assert detail["messages"][1]["model"] == "fake-model"
+
+
+def test_deleted_chat_is_gone(client, model):
+    model.queue(answer("Hi."))
+    session_id = client.post("/chat", json={"message": "Hello"}).json()["session_id"]
+
+    assert client.delete(f"/chat/sessions/{session_id}").status_code == 204
+    assert client.get(f"/chat/sessions/{session_id}").status_code == 404
+    assert client.delete(f"/chat/sessions/{session_id}").status_code == 404
+    assert client.get("/chat/sessions").json() == {"sessions": []}

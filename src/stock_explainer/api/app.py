@@ -10,13 +10,17 @@ from typing import Annotated, Literal
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from stock_explainer.api.schemas import (
+    ChatMessageOut,
     ChatRequest,
     ChatResponse,
+    ChatSessionDetailOut,
+    ChatSessionListOut,
+    ChatSessionOut,
     CitationOut,
     ErrorResponse,
     TickerListOut,
@@ -25,7 +29,7 @@ from stock_explainer.api.schemas import (
     UsageOut,
     report_out,
 )
-from stock_explainer.chat import ChatError, ChatService, ChatSessionNotFoundError
+from stock_explainer.chat import ChatError, ChatService, ChatSessionNotFoundError, split_focus
 from stock_explainer.config import DEFAULT_MODELS, Settings
 from stock_explainer.domain import Category, PrimaryDriver
 from stock_explainer.explainer.agent import ExplainerAgent
@@ -280,6 +284,56 @@ def create_app(services: Services | None = None) -> FastAPI:
         window_start, window_end = resolve_window(lookback_days, start, end)
         report = run_report(services.reports.refresh, symbol, window_start, window_end)
         return report_out(report, "all", None, None, 0.0, include_prices=False)
+
+    @app.get("/chat/sessions", response_model=ChatSessionListOut)
+    def list_chat_sessions() -> ChatSessionListOut:
+        """Saved chats, most recently active first."""
+        return ChatSessionListOut(
+            sessions=[
+                ChatSessionOut(
+                    id=s.id,
+                    title=s.title,
+                    created_at=s.created_at,
+                    updated_at=s.updated_at,
+                    messages=s.messages,
+                )
+                for s in services.chat.list_sessions()
+            ]
+        )
+
+    @app.get("/chat/sessions/{session_id}", response_model=ChatSessionDetailOut)
+    def get_chat_session(session_id: str) -> ChatSessionDetailOut:
+        """A saved chat's messages, with each answer's citations and cost as they were
+        when answered. Reads the database only; no model is called."""
+        try:
+            messages = services.chat.get_session(session_id)
+        except ChatSessionNotFoundError as error:
+            raise ApiError(404, "chat_session_not_found", f"Unknown session '{error}'") from error
+        out = []
+        for message in messages:
+            ticker, content = (
+                split_focus(message.content) if message.role == "user" else (None, message.content)
+            )
+            out.append(
+                ChatMessageOut(
+                    role=message.role,
+                    content=content,
+                    ticker=ticker,
+                    citations=[CitationOut(**c) for c in message.citations],
+                    model=message.model,
+                    usage=UsageOut.from_domain(message.usage),
+                    created_at=message.created_at,
+                )
+            )
+        return ChatSessionDetailOut(session_id=session_id, messages=out)
+
+    @app.delete("/chat/sessions/{session_id}", status_code=204)
+    def delete_chat_session(session_id: str) -> Response:
+        try:
+            services.chat.delete_session(session_id)
+        except ChatSessionNotFoundError as error:
+            raise ApiError(404, "chat_session_not_found", f"Unknown session '{error}'") from error
+        return Response(status_code=204)
 
     @app.post("/chat", response_model=ChatResponse)
     def chat(request: ChatRequest) -> ChatResponse:

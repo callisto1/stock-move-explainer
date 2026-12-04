@@ -5,10 +5,11 @@
 const $ = (id) => document.getElementById(id);
 const POLL_MS = 3000;
 
-// The chat session lives in memory only: a reload starts a new conversation, so the
-// model never remembers messages the page no longer shows.
+// Chats are saved on the server. The open chat's id is remembered in the browser, so a
+// reload reopens it (its messages are redrawn from storage, so nothing is hidden from view).
+const SESSION_KEY = "stock-move-explainer.chat-session";
 const state = {
-  sessionId: null,
+  sessionId: localStorage.getItem(SESSION_KEY),
   focusTicker: null,
   direction: "all",
   report: null,
@@ -464,7 +465,7 @@ async function sendMessage(event) {
         ticker: state.focusTicker,
       }),
     });
-    state.sessionId = answer.session_id;
+    setSession(answer.session_id);
     pending.className = "message assistant";
     pending.innerHTML =
       renderMarkdown(answer.answer) +
@@ -480,11 +481,102 @@ async function sendMessage(event) {
   }
 }
 
+function setSession(sessionId) {
+  state.sessionId = sessionId;
+  if (sessionId) localStorage.setItem(SESSION_KEY, sessionId);
+  else localStorage.removeItem(SESSION_KEY);
+}
+
 function newChat() {
-  state.sessionId = null;
+  setSession(null);
   $("messages").innerHTML = "";
   showWelcome();
+  closeHistory();
   $("chat-input").focus();
+}
+
+// --- saved chats -----------------------------------------------------------------------
+
+async function openChat(sessionId) {
+  try {
+    const detail = await api(`/chat/sessions/${encodeURIComponent(sessionId)}`);
+    setSession(sessionId);
+    $("messages").innerHTML = "";
+    for (const m of detail.messages) {
+      if (m.role === "user") {
+        const focus = m.ticker ? `<span class="message-focus">${escapeHtml(m.ticker)}</span>` : "";
+        addMessage("user", `${focus}<p>${escapeHtml(m.content)}</p>`);
+      } else {
+        addMessage(
+          "assistant",
+          renderMarkdown(m.content) + renderCitations(m.citations) + renderUsage(m.model, m.usage),
+        );
+      }
+    }
+    if (!detail.messages.length) showWelcome();
+  } catch {
+    // The chat was deleted (or the database reset): start fresh.
+    setSession(null);
+    $("messages").innerHTML = "";
+    showWelcome();
+  }
+  closeHistory();
+}
+
+async function loadHistory() {
+  const list = $("history-list");
+  try {
+    const { sessions } = await api("/chat/sessions");
+    list.innerHTML = sessions.length
+      ? sessions
+          .map(
+            (s) => `
+        <li class="history-item ${s.id === state.sessionId ? "current" : ""}">
+          <button type="button" class="history-open" data-session="${escapeHtml(s.id)}">
+            <span class="history-title">${escapeHtml(s.title)}</span>
+            <span class="history-meta">${formatTimestamp(s.updated_at)} · ${s.messages / 2} ${
+              s.messages === 2 ? "question" : "questions"
+            }</span>
+          </button>
+          <button type="button" class="history-delete" data-session="${escapeHtml(s.id)}"
+                  aria-label="Delete this chat" title="Delete this chat">×</button>
+        </li>`,
+          )
+          .join("")
+      : `<li class="empty">No saved chats yet.</li>`;
+  } catch (error) {
+    list.innerHTML = `<li class="error">${escapeHtml(error.message)}</li>`;
+  }
+}
+
+function toggleHistory() {
+  const panel = $("history");
+  if (panel.hidden) {
+    panel.hidden = false;
+    $("history-toggle").setAttribute("aria-expanded", "true");
+    loadHistory();
+  } else {
+    closeHistory();
+  }
+}
+
+function closeHistory() {
+  $("history").hidden = true;
+  $("history-toggle").setAttribute("aria-expanded", "false");
+}
+
+async function deleteChat(sessionId) {
+  try {
+    await api(`/chat/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+  } catch (error) {
+    // Already gone: refreshing the list below shows the current state.
+  }
+  if (sessionId === state.sessionId) {
+    setSession(null);
+    $("messages").innerHTML = "";
+    showWelcome();
+  }
+  loadHistory();
 }
 
 function showWelcome() {
@@ -539,5 +631,17 @@ $("chat-input").addEventListener("keydown", (event) => {
   }
 });
 
-showWelcome();
+$("history-toggle").addEventListener("click", toggleHistory);
+$("history-list").addEventListener("click", (event) => {
+  const remove = event.target.closest(".history-delete");
+  if (remove) {
+    deleteChat(remove.dataset.session);
+    return;
+  }
+  const open = event.target.closest(".history-open");
+  if (open) openChat(open.dataset.session);
+});
+
+if (state.sessionId) openChat(state.sessionId);
+else showWelcome();
 loadTickers();

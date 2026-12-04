@@ -73,8 +73,18 @@
             Focus: <strong id="focus-ticker"></strong>
             <button id="clear-focus" class="chip-x" type="button" aria-label="Clear focus">×</button>
           </span>
+          <button id="history-toggle" class="ghost" type="button" aria-expanded="false"
+                  aria-controls="history">History</button>
           <button id="new-chat" class="ghost" type="button">New chat</button>
         </div>
+      </div>
+
+      <div id="history" class="history" hidden>
+        <div class="history-head">
+          <h3>Saved chats</h3>
+          <span class="hint">Reopening a chat shows its answers and sources without calling a model.</span>
+        </div>
+        <ul id="history-list" class="history-list"></ul>
       </div>
 
       <ol id="messages" class="messages" aria-live="polite"></ol>

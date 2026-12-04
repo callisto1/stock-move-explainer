@@ -137,19 +137,43 @@ def test_company_upsert_replaces_profile(repo):
     )
 
 
-def test_chat_messages_round_trip_in_order(repo):
-    repo.create_chat_session("s1")
-    repo.append_chat_messages(
+def test_chat_turns_round_trip_with_citations_and_usage(repo):
+    from stock_explainer.llm.usage import Usage
+
+    repo.create_chat_session("s1", title="Why did NVDA drop?")
+    citation = {
+        "ticker": "NVDA",
+        "date": "2026-03-03",
+        "rank": 1,
+        "category": "company",
+        "title": "Beat",
+        "uri": "https://a",
+        "source_type": "news",
+    }
+    repo.append_chat_turn(
         "s1",
-        [{"role": "user", "content": "hi"}, {"role": "assistant", "content": [{"t": 1}]}],
+        "Why did NVDA drop?",
+        "Earnings.",
+        [citation],
+        Usage(100, 10, cost_usd=0.01),
+        "openai/gpt-6.2-sol",
     )
 
     assert repo.chat_session_exists("s1")
     assert not repo.chat_session_exists("s2")
-    assert repo.get_chat_messages("s1") == [
-        {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": [{"t": 1}]},
-    ]
+    question, answer = repo.get_chat_messages("s1")
+    assert (question.role, question.content, question.citations) == (
+        "user",
+        "Why did NVDA drop?",
+        [],
+    )
+    assert (answer.role, answer.content, answer.model) == (
+        "assistant",
+        "Earnings.",
+        "openai/gpt-6.2-sol",
+    )
+    assert answer.citations == [citation]
+    assert answer.usage.cost_usd == 0.01 and answer.created_at
 
 
 def test_database_from_an_earlier_version_gains_new_columns(tmp_path):
@@ -272,3 +296,56 @@ def test_question_words_like_caused_do_not_match_every_rationale(repo):
     hits = repo.search_movements("Which moves were caused by an SEC probe?", limit=5)
 
     assert [m.ticker for m in hits] == ["NVDA"]
+
+
+def test_chat_sessions_are_listed_newest_activity_first_with_titles(repo):
+    import time
+
+    repo.create_chat_session("old", title="First chat")
+    repo.append_chat_turn("old", "q", "a", [], None, "m")
+    time.sleep(1.1)  # timestamps have one-second resolution
+    repo.create_chat_session("new", title="Second chat")
+    repo.append_chat_turn("new", "q", "a", [], None, "m")
+    repo.append_chat_turn("new", "q2", "a2", [], None, "m")
+
+    sessions = repo.list_chat_sessions(limit=10)
+
+    assert [(s.id, s.title, s.messages) for s in sessions] == [
+        ("new", "Second chat", 4),
+        ("old", "First chat", 2),
+    ]
+    assert sessions[0].updated_at >= sessions[0].created_at
+
+
+def test_deleting_a_chat_session_removes_its_messages(repo):
+    repo.create_chat_session("s1", title="t")
+    repo.append_chat_turn("s1", "q", "a", [], None, "m")
+
+    assert repo.delete_chat_session("s1") is True
+    assert repo.delete_chat_session("s1") is False
+    assert not repo.chat_session_exists("s1")
+    assert repo.get_chat_messages("s1") == []
+
+
+def test_chats_from_an_older_database_are_kept(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, created_at TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TABLE chat_messages (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL "
+            "REFERENCES chat_sessions(id) ON DELETE CASCADE, role TEXT NOT NULL, "
+            "content TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO chat_sessions VALUES ('s1', '2026-12-04T10:00:00+00:00')")
+        conn.execute(
+            "INSERT INTO chat_messages (session_id, role, content) VALUES "
+            "('s1', 'user', '\"Why?\"'), ('s1', 'assistant', '\"Because.\"')"
+        )
+
+    repo = Repository(path)
+
+    [session] = repo.list_chat_sessions(limit=10)
+    assert (session.title, session.messages) == ("Why?", 2)
+    assert [m.content for m in repo.get_chat_messages("s1")] == ["Why?", "Because."]

@@ -134,6 +134,25 @@ class TickerSummary:
 
 
 @dataclass(frozen=True)
+class ChatSessionSummary:
+    id: str
+    title: str
+    created_at: str
+    updated_at: str
+    messages: int
+
+
+@dataclass(frozen=True)
+class ChatMessage:
+    role: str  # "user" or "assistant"
+    content: str
+    citations: list[dict[str, Any]] = field(default_factory=list)
+    usage: Usage | None = None
+    model: str | None = None
+    created_at: str | None = None
+
+
+@dataclass(frozen=True)
 class Movement:
     """A stored move, with its explanation if one has been produced."""
 

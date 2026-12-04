@@ -12,6 +12,8 @@ from typing import Any
 
 from stock_explainer.domain import (
     Category,
+    ChatMessage,
+    ChatSessionSummary,
     CompanyProfile,
     DetectedMove,
     EvidenceItem,
@@ -95,14 +97,22 @@ CREATE TABLE IF NOT EXISTS movement_evidence (
 
 CREATE TABLE IF NOT EXISTS chat_sessions (
     id TEXT PRIMARY KEY,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    title TEXT,
+    updated_at TEXT
 );
 
+-- One row per message. Assistant rows keep the citations, usage and model of the answer,
+-- so a reopened chat shows exactly what was answered without calling a model again.
 CREATE TABLE IF NOT EXISTS chat_messages (
     id INTEGER PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
     role TEXT NOT NULL,
-    content TEXT NOT NULL
+    content TEXT NOT NULL,
+    citations TEXT,
+    usage TEXT,
+    model TEXT,
+    created_at TEXT
 );
 
 -- Full-text index over each explained move: its summary and its evidence. Used by chat
@@ -167,12 +177,33 @@ _SEARCH_STOPWORDS = {
     "due",
 }
 
-# Columns added after the first release, in the order they were added.
-MOVEMENT_COLUMNS_ADDED_LATER = [
-    ("failed_attempts", "INTEGER NOT NULL DEFAULT 0"),
-    ("explanation_usage", "TEXT"),
-    ("total_cost_usd", "REAL NOT NULL DEFAULT 0"),
-]
+# Columns added after the first release, per table, in the order they were added.
+COLUMNS_ADDED_LATER = {
+    "movements": [
+        ("failed_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("explanation_usage", "TEXT"),
+        ("total_cost_usd", "REAL NOT NULL DEFAULT 0"),
+    ],
+    "chat_sessions": [("title", "TEXT"), ("updated_at", "TEXT")],
+    "chat_messages": [
+        ("citations", "TEXT"),
+        ("usage", "TEXT"),
+        ("model", "TEXT"),
+        ("created_at", "TEXT"),
+    ],
+}
+
+FOCUS_PREFIX = "[Ticker in focus: "
+CHAT_TITLE_LENGTH = 80
+
+
+def _chat_title(question: str) -> str:
+    """A session's title: its first question, without the focus marker, shortened."""
+    text = question
+    if text.startswith(FOCUS_PREFIX) and "\n" in text:
+        text = text.split("\n", 1)[1]
+    text = " ".join(text.split())
+    return text if len(text) <= CHAT_TITLE_LENGTH else text[: CHAT_TITLE_LENGTH - 1] + "…"
 
 
 def _usage_to_json(usage: Usage | None) -> str | None:
@@ -201,10 +232,25 @@ class Repository:
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> None:
         """Brings databases created by earlier versions up to the current schema."""
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(movements)")}
-        for name, definition in MOVEMENT_COLUMNS_ADDED_LATER:
-            if name not in columns:
-                conn.execute(f"ALTER TABLE movements ADD COLUMN {name} {definition}")
+        for table, added in COLUMNS_ADDED_LATER.items():
+            columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for name, definition in added:
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+        # Chats saved before titles existed are titled by their first question.
+        untitled = conn.execute("SELECT id, created_at FROM chat_sessions WHERE title IS NULL")
+        for row in untitled.fetchall():
+            first = conn.execute(
+                "SELECT content FROM chat_messages WHERE session_id = ? AND role = 'user' "
+                "ORDER BY id LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            title = _chat_title(json.loads(first["content"])) if first else "Untitled chat"
+            conn.execute(
+                "UPDATE chat_sessions SET title = ?, updated_at = COALESCE(updated_at, ?) "
+                "WHERE id = ?",
+                (title, row["created_at"], row["id"]),
+            )
         indexed = conn.execute("SELECT COUNT(*) FROM movement_search").fetchone()[0]
         if indexed == 0:
             explained = conn.execute(
@@ -553,10 +599,12 @@ class Repository:
 
     # --- chat ------------------------------------------------------------------
 
-    def create_chat_session(self, session_id: str) -> None:
+    def create_chat_session(self, session_id: str, title: str) -> None:
+        now = _now()
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO chat_sessions (id, created_at) VALUES (?, ?)", (session_id, _now())
+                "INSERT INTO chat_sessions (id, created_at, title, updated_at) VALUES (?, ?, ?, ?)",
+                (session_id, now, _chat_title(title), now),
             )
 
     def chat_session_exists(self, session_id: str) -> bool:
@@ -564,20 +612,77 @@ class Repository:
             row = conn.execute("SELECT 1 FROM chat_sessions WHERE id = ?", (session_id,)).fetchone()
         return row is not None
 
-    def append_chat_messages(self, session_id: str, messages: list[dict[str, Any]]) -> None:
+    def append_chat_turn(
+        self,
+        session_id: str,
+        question: str,
+        answer: str,
+        citations: list[dict[str, Any]],
+        usage: Usage | None,
+        model: str,
+    ) -> None:
+        now = _now()
         with self._connect() as conn:
-            conn.executemany(
-                "INSERT INTO chat_messages (session_id, role, content) VALUES (?, ?, ?)",
-                [(session_id, m["role"], json.dumps(m["content"])) for m in messages],
+            conn.execute(
+                "INSERT INTO chat_messages (session_id, role, content, created_at) "
+                "VALUES (?, 'user', ?, ?)",
+                (session_id, json.dumps(question), now),
             )
+            conn.execute(
+                "INSERT INTO chat_messages (session_id, role, content, citations, usage, model, "
+                "created_at) VALUES (?, 'assistant', ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    json.dumps(answer),
+                    json.dumps(citations),
+                    _usage_to_json(usage),
+                    model,
+                    now,
+                ),
+            )
+            conn.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, session_id))
 
-    def get_chat_messages(self, session_id: str) -> list[dict[str, Any]]:
+    def get_chat_messages(self, session_id: str) -> list[ChatMessage]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT role, content FROM chat_messages WHERE session_id = ? ORDER BY id",
-                (session_id,),
+                "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id", (session_id,)
             ).fetchall()
-        return [{"role": r["role"], "content": json.loads(r["content"])} for r in rows]
+        return [
+            ChatMessage(
+                role=r["role"],
+                content=json.loads(r["content"]),
+                citations=json.loads(r["citations"]) if r["citations"] else [],
+                usage=_usage_from_json(r["usage"]),
+                model=r["model"],
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def list_chat_sessions(self, limit: int) -> list[ChatSessionSummary]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT s.id, s.title, s.created_at, COALESCE(s.updated_at, s.created_at) "
+                "AS updated_at, COUNT(m.id) AS messages FROM chat_sessions s "
+                "LEFT JOIN chat_messages m ON m.session_id = s.id "
+                "GROUP BY s.id ORDER BY updated_at DESC, s.id LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [
+            ChatSessionSummary(
+                id=r["id"],
+                title=r["title"] or "Untitled chat",
+                created_at=r["created_at"],
+                updated_at=r["updated_at"],
+                messages=r["messages"],
+            )
+            for r in rows
+        ]
+
+    def delete_chat_session(self, session_id: str) -> bool:
+        with self._connect() as conn:
+            deleted = conn.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
+        return deleted.rowcount > 0
 
 
 def _ranked_evidence_from_row(row: sqlite3.Row) -> RankedEvidence:
