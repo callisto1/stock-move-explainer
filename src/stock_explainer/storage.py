@@ -1,6 +1,7 @@
 """SQLite persistence for prices, moves, evidence and chat history."""
 
 import json
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -103,8 +104,68 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     role TEXT NOT NULL,
     content TEXT NOT NULL
 );
+
+-- Full-text index over each explained move: its summary and its evidence. Used by chat
+-- to find moves relevant to a question without calling a model.
+CREATE VIRTUAL TABLE IF NOT EXISTS movement_search USING fts5(
+    content,
+    movement_id UNINDEXED,
+    tokenize = 'porter unicode61'
+);
 """
 
+
+_SEARCH_STOPWORDS = {
+    "the",
+    "and",
+    "for",
+    "why",
+    "what",
+    "was",
+    "were",
+    "did",
+    "does",
+    "has",
+    "have",
+    "how",
+    "which",
+    "when",
+    "who",
+    "with",
+    "about",
+    "this",
+    "that",
+    "are",
+    "its",
+    "it",
+    "of",
+    "on",
+    "in",
+    "to",
+    "a",
+    "is",
+    "be",
+    "by",
+    "or",
+    "an",
+    "at",
+    "as",
+    "do",
+    "so",
+    "me",
+    "my",
+    "stock",
+    "stocks",
+    "move",
+    "moves",
+    "moved",
+    "recently",
+    "today",
+    # Words that describe the question rather than its subject ("what caused ...").
+    *["cause", "caused", "causes", "driven", "drove", "drive", "reason", "reasons"],
+    *["explain", "explained", "behind", "news", "happened", "happen", "after", "because"],
+    "due",
+}
 
 # Columns added after the first release, in the order they were added.
 MOVEMENT_COLUMNS_ADDED_LATER = [
@@ -144,6 +205,61 @@ class Repository:
         for name, definition in MOVEMENT_COLUMNS_ADDED_LATER:
             if name not in columns:
                 conn.execute(f"ALTER TABLE movements ADD COLUMN {name} {definition}")
+        indexed = conn.execute("SELECT COUNT(*) FROM movement_search").fetchone()[0]
+        if indexed == 0:
+            explained = conn.execute(
+                "SELECT id FROM movements WHERE status = ?", (MovementStatus.EXPLAINED.value,)
+            ).fetchall()
+            for row in explained:
+                Repository._index_movement(conn, row["id"])
+
+    @staticmethod
+    def _index_movement(conn: sqlite3.Connection, movement_id: int) -> None:
+        conn.execute("DELETE FROM movement_search WHERE movement_id = ?", (movement_id,))
+        movement = conn.execute(
+            "SELECT ticker, summary FROM movements WHERE id = ?", (movement_id,)
+        ).fetchone()
+        evidence = conn.execute(
+            "SELECT e.title, e.excerpt, me.rationale FROM movement_evidence me "
+            "JOIN evidence_items e ON e.id = me.evidence_id WHERE me.movement_id = ?",
+            (movement_id,),
+        ).fetchall()
+        parts = [movement["ticker"], movement["summary"] or ""]
+        for row in evidence:
+            parts.extend(part for part in (row["title"], row["rationale"], row["excerpt"]) if part)
+        conn.execute(
+            "INSERT INTO movement_search (content, movement_id) VALUES (?, ?)",
+            ("\n".join(parts), movement_id),
+        )
+
+    def search_movements(self, query: str, limit: int) -> list[Movement]:
+        """Explained moves whose summary or evidence matches the query's words, best first.
+        The query is reduced to plain words, so user input cannot inject FTS syntax."""
+        words = [w for w in re.findall(r"[A-Za-z0-9]+", query.lower()) if len(w) > 1]
+        words = [w for w in words if w not in _SEARCH_STOPWORDS]
+        if not words:
+            return []
+        match = " OR ".join(f'"{w}"' for w in dict.fromkeys(words))
+        with self._connect() as conn:
+            ids = [
+                row["movement_id"]
+                for row in conn.execute(
+                    "SELECT movement_id FROM movement_search WHERE movement_search MATCH ? "
+                    "ORDER BY bm25(movement_search) LIMIT ?",
+                    (match, limit),
+                )
+            ]
+            rows = (
+                {
+                    row["id"]: row
+                    for row in conn.execute(
+                        f"SELECT * FROM movements WHERE id IN ({','.join('?' * len(ids))})", ids
+                    )
+                }
+                if ids
+                else {}
+            )
+            return [self._movement_from_row(conn, rows[i]) for i in ids if i in rows]
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -359,6 +475,7 @@ class Repository:
                     movement_id,
                 ),
             )
+            self._index_movement(conn, movement_id)
 
     def mark_failed(self, movement_id: int, error: str, cost_usd: float | None = None) -> None:
         """Records a failed attempt and what it cost. A move that already has an explanation

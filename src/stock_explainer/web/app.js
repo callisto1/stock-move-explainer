@@ -254,7 +254,8 @@ function showWelcome() {
   addMessage(
     "assistant intro",
     "<p>Fetch a ticker on the left, then ask things like <em>“Why did NVDA drop on Nov 20?”</em> " +
-      "or <em>“Which moves were driven by macro news?”</em>. I can also analyse a ticker that is not stored yet.</p>",
+      "or <em>“Which moves were driven by macro news?”</em>. Answers use only what is already " +
+      "stored, so fetch a ticker first to add it.</p>",
   );
 }
 

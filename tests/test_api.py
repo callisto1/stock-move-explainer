@@ -87,7 +87,7 @@ def client(tmp_path, explainer, model):
     repo = Repository(settings.database_path)
     prices = PriceService(repo, provider, today=lambda: TODAY)
     reports = ReportService(settings, repo, prices, explainer, today=lambda: TODAY)
-    chat = ChatService(settings, model, repo, reports, today=lambda: TODAY)
+    chat = ChatService(settings, model, repo, today=lambda: TODAY)
     services = Services(settings=settings, reports=reports, chat=chat, today=lambda: TODAY)
     return TestClient(create_app(services))
 
@@ -246,67 +246,43 @@ def test_refresh_re_explains(client, explainer):
 # --- POST /chat ------------------------------------------------------------------------
 
 
-def answer(answer_text: str, citations=()) -> AssistantTurn:
-    arguments = {"answer": answer_text, "citations": list(citations)}
+def answer(answer_text: str, citation_ids=()) -> AssistantTurn:
+    arguments = {"answer": answer_text, "citation_ids": list(citation_ids)}
     return AssistantTurn(
         StopReason.TOOL_USE, tool_calls=[ToolCall("a", "submit_answer", arguments)]
     )
 
 
-def lookup(name: str, arguments: dict) -> AssistantTurn:
-    return AssistantTurn(StopReason.TOOL_USE, tool_calls=[ToolCall("t1", name, arguments)])
+def prompt_seen(model, call: int = 0) -> str:
+    """The last user message the model received on a given call."""
+    role, text = model.snapshots[call][-1]
+    assert role == "user"
+    return text
 
 
-def tool_results_seen(model, step: int):
-    role, results = model.snapshots[step][-1]
-    assert role == "tool_results"
-    return results
-
-
-def test_chat_answers_from_stored_data_with_verified_citations(client, model):
+def test_chat_answers_from_stored_data_in_one_call_with_verified_citations(client, model):
     client.get("/tickers/NVDA", params={"start": "2026-03-02"})
-    model.queue(
-        lookup("get_movement", {"ticker": "NVDA", "date": "2026-03-04"}),
-        answer(
-            "NVDA rose 5% on an earnings beat.",
-            [
-                {"ticker": "NVDA", "date": "2026-03-04", "evidence_uri": "https://news/beat"},
-                {"ticker": "NVDA", "date": "2026-03-04", "evidence_uri": "https://invented"},
-            ],
-        ),
-    )
+    model.queue(answer("NVDA rose 5% on an earnings beat.", ["C1", "C99"]))
 
     body = client.post("/chat", json={"message": "Why did NVDA jump on March 4th?"}).json()
 
+    assert len(model.snapshots) == 1  # one model call
     assert body["answer"] == "NVDA rose 5% on an earnings beat."
-    assert body["citations"] == [
-        {
-            "ticker": "NVDA",
-            "date": "2026-03-04",
-            "rank": 1,
-            "category": "company",
-            "title": "NVIDIA beats estimates",
-            "uri": "https://news/beat",
-            "source_type": "news",
-        }
-    ]
-    [result] = tool_results_seen(model, 1)
-    assert "Earnings beat drove the rally" in result.content
+    [citation] = body["citations"]  # C99 does not exist and is dropped
+    assert citation["ticker"] == "NVDA" and citation["rank"] == 1
+    assert citation["uri"] in {"https://news/beat", "market://NVDA/x", "specialist://s"}
+    assert "Earnings beat drove the rally" in prompt_seen(model)
 
 
-def test_chat_offers_lookup_tools_and_submit_answer(client, model):
-    model.queue(answer("Hi."))
+def test_chat_never_runs_investigations(client, model, explainer):
+    model.queue(answer("NVDA is not stored yet; fetch it first."))
 
-    client.post("/chat", json={"message": "Hello"})
+    body = client.post("/chat", json={"message": "Why did NVDA move?", "ticker": "NVDA"}).json()
 
-    names = [t.name for t in model.conversations[0].tools]
-    assert names == [
-        "list_movements",
-        "get_movement",
-        "get_prices",
-        "analyze_ticker",
-        "submit_answer",
-    ]
+    assert explainer.contexts == []
+    assert [t.name for t in model.conversations[0].tools] == ["submit_answer"]
+    assert "Stored tickers: none yet" in prompt_seen(model)
+    assert body["citations"] == []
 
 
 def test_plain_text_reply_is_an_answer_without_citations(client, model):
@@ -327,32 +303,9 @@ def test_chat_session_continues_with_history(client, model):
     ).json()
 
     assert second["session_id"] == first["session_id"]
-    assert model.conversations[1].messages[:3] == [
-        ("user", "Hello"),
-        ("assistant", "First."),
-        ("user", "And?"),
-    ]
-
-
-def test_chat_can_trigger_an_analysis(client, model, explainer):
-    model.queue(lookup("analyze_ticker", {"ticker": "nvda", "lookback_days": 30}), answer("Done."))
-
-    client.post("/chat", json={"message": "Analyse NVDA"})
-
-    assert len(explainer.contexts) == 3
-
-
-def test_chat_tool_errors_are_returned_to_the_model(client, model):
-    model.queue(
-        lookup("get_prices", {"ticker": "NVDA", "start_date": "bad", "end_date": "2026-03-01"}),
-        answer("Sorry."),
-    )
-
-    resp = client.post("/chat", json={"message": "prices?"})
-
-    assert resp.status_code == 200
-    [result] = tool_results_seen(model, 1)
-    assert result.is_error
+    history = model.conversations[1].messages
+    assert history[:2] == [("user", "Hello"), ("assistant", "First.")]
+    assert history[2][1].endswith("Question: And?")
 
 
 def test_unknown_chat_session_is_404(client):
@@ -398,11 +351,9 @@ def test_failed_turn_adds_nothing_to_an_existing_session(client, model):
 
     client.post("/chat", json={"message": "three", "session_id": session})
 
-    assert model.conversations[2].messages[:3] == [
-        ("user", "one"),
-        ("assistant", "First."),
-        ("user", "three"),
-    ]
+    messages = model.conversations[2].messages
+    assert messages[:2] == [("user", "one"), ("assistant", "First.")]
+    assert messages[2][1].endswith("Question: three")
 
 
 # --- GET /tickers and the UI -------------------------------------------------------------

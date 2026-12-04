@@ -205,3 +205,70 @@ def test_ticker_summaries_exclude_benchmarks_without_a_company_profile(repo):
     repo.set_coverage("SPY", date(2026, 3, 1), date(2026, 3, 20))
 
     assert repo.list_ticker_summaries(min_abs_pct=2.0) == []
+
+
+# --- full-text search over explained moves ----------------------------------------------
+
+
+def explained(repo, ticker: str, day: int, summary: str, title: str) -> int:
+    movement_id = repo.upsert_movement(ticker, move(day, 4.0), None, None, 2.0)
+    item = EvidenceItem(SourceType.NEWS, "exa", f"https://{ticker}/{day}", title)
+    repo.save_explanation(
+        movement_id,
+        Explanation(
+            summary,
+            PrimaryDriver.MACRO,
+            [RankedEvidence(1, 0.9, Category.MACRO, "why", item)],
+            ["exa"],
+        ),
+    )
+    return movement_id
+
+
+def test_search_finds_moves_by_summary_or_evidence_best_match_first(repo):
+    explained(repo, "NVDA", 3, "Export controls on AI chips hit chipmakers.", "Commerce rule")
+    explained(repo, "JPM", 4, "Banks fell after the Fed signalled more rate hikes.", "Fed minutes")
+    explained(repo, "AMD", 5, "Chip stocks slid.", "New export controls tighten AI chip sales")
+
+    hits = repo.search_movements("export controls chips", limit=5)
+
+    assert [m.ticker for m in hits][:2] in (["NVDA", "AMD"], ["AMD", "NVDA"])
+    assert "JPM" not in [m.ticker for m in hits]
+    assert repo.search_movements("rate hikes", limit=5)[0].ticker == "JPM"
+
+
+def test_search_ignores_punctuation_and_query_syntax(repo):
+    explained(repo, "NVDA", 3, "Export controls hit chipmakers.", "Commerce rule")
+
+    assert repo.search_movements('export" OR (controls* AND', limit=5)[0].ticker == "NVDA"
+    assert repo.search_movements("?!", limit=5) == []
+
+
+def test_re_explaining_a_move_replaces_its_search_entry(repo):
+    movement_id = explained(repo, "NVDA", 3, "Export controls hit chipmakers.", "Commerce rule")
+
+    repo.save_explanation(movement_id, Explanation("Earnings beat.", PrimaryDriver.COMPANY, [], []))
+
+    assert repo.search_movements("export", limit=5) == []
+    assert repo.search_movements("earnings", limit=5)[0].id == movement_id
+
+
+def test_existing_explanations_are_indexed_when_an_older_database_is_opened(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "t.db"
+    repo = Repository(path)
+    explained(repo, "NVDA", 3, "Export controls hit chipmakers.", "Commerce rule")
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP TABLE movement_search")  # as created by a version without search
+
+    assert Repository(path).search_movements("export", limit=5)[0].ticker == "NVDA"
+
+
+def test_question_words_like_caused_do_not_match_every_rationale(repo):
+    explained(repo, "NVDA", 3, "An SEC probe hit the stock.", "SEC probe")
+    explained(repo, "KO", 4, "Coca-Cola beat estimates.", "Earnings beat")  # rationale "why"
+
+    hits = repo.search_movements("Which moves were caused by an SEC probe?", limit=5)
+
+    assert [m.ticker for m in hits] == ["NVDA"]

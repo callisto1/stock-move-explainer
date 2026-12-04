@@ -89,7 +89,7 @@ def build_services(settings: Settings) -> Services:
     )
     reports = ReportService(settings, repository, prices, explainer)
     chat_provider = make_provider(settings.chat_provider, settings.resolved_chat_model)
-    chat = ChatService(settings, chat_provider, repository, reports)
+    chat = ChatService(settings, chat_provider, repository)
     logger.info(
         "Orchestrator: %s via %s. Chat: %s via %s. Signal sources: %s",
         orchestrator.model,

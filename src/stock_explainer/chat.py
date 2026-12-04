@@ -1,110 +1,60 @@
-"""Chat over the stored findings. The model answers from the database through read-only
-tools, and can run an analysis for a ticker or window that has not been analysed yet."""
+"""Chat over the stored findings: retrieve in code, answer with one model call.
 
-import json
+Retrieval (`chat_context.py`) picks the relevant stored moves and evidence from SQLite and
+labels each evidence item C1, C2, ... The model answers once, citing those labels, and the
+citations are mapped back to stored evidence here. Chat never runs investigations: if data
+is missing, the answer says so and the user fetches the ticker explicitly.
+"""
+
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import date, timedelta
-from typing import Any
+from datetime import date
 
+from stock_explainer.chat_context import ChatContext, build_chat_context, mentioned_tickers
 from stock_explainer.config import Settings
-from stock_explainer.domain import Category, Movement, SourceType
-from stock_explainer.llm import (
-    ModelError,
-    ModelProvider,
-    StopReason,
-    ToolCall,
-    ToolResult,
-    ToolSpec,
-)
+from stock_explainer.domain import Category, SourceType
+from stock_explainer.llm import ModelError, ModelProvider, StopReason, ToolSpec
 from stock_explainer.llm.usage import Usage, metering
 from stock_explainer.prices import market_today
-from stock_explainer.reports import ReportService
 from stock_explainer.storage import Repository
 from stock_explainer.tickers import normalize_ticker
 
 logger = logging.getLogger(__name__)
 
-MAX_CHAT_TURNS = 8
 # Earlier messages replayed to the model; older ones are dropped to bound prompt size.
 MAX_HISTORY_MESSAGES = 20
-TODAY_PLACEHOLDER = "{today}"
+FOCUS_PREFIX = "[Ticker in focus: "
 
 SYSTEM_PROMPT = """\
-You answer questions about why stocks moved, using a database of detected large daily moves \
-and the ranked evidence behind each explanation.
+You answer questions about why stocks moved. Each question comes with context retrieved \
+from a database: stored tickers, their large daily moves, and the ranked evidence behind \
+each explanation, labelled C1, C2, ...
 
-- Use the tools to look things up. Never invent moves, dates, numbers or sources.
-- If a ticker or period has not been analysed yet, call analyze_ticker first. It is slow \
-and costs money, so only use it when the stored data cannot answer the question.
-- Give your final answer by calling submit_answer. Cite the evidence you relied on: each \
-citation is the ticker, the move date and the evidence URI exactly as the tools returned them.
-- Keep answers short and plain. Say clearly when the evidence is thin or a move is unexplained.
-- Today's date is {today}."""
+- Answer only from the context. Do not invent moves, dates, numbers or sources. General \
+market knowledge may explain a concept, but say when you are doing that.
+- If the context lacks what is needed (a ticker that is not stored, a move that is not \
+explained yet, a period outside the stored prices), say so plainly and suggest fetching \
+the ticker in the app.
+- Call submit_answer once with your answer and the labels of the evidence you relied on.
+- Keep answers short and plain."""
 
-
-def _tool(name: str, description: str, properties: dict[str, Any]) -> ToolSpec:
-    return ToolSpec(
-        name=name,
-        description=description,
-        parameters={
-            "type": "object",
-            "properties": properties,
-            "required": list(properties),
-            "additionalProperties": False,
-        },
-    )
-
-
-_TICKER = {"type": "string", "description": "Ticker symbol, e.g. NVDA."}
-_DATE = {"type": "string", "description": "YYYY-MM-DD"}
-
-SUBMIT_ANSWER_TOOL = _tool(
-    "submit_answer",
-    "Give your final answer to the user. Call this once, when you are done.",
-    {
-        "answer": {"type": "string"},
-        "citations": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "ticker": _TICKER,
-                    "date": _DATE,
-                    "evidence_uri": {"type": "string"},
-                },
-                "required": ["ticker", "date", "evidence_uri"],
-                "additionalProperties": False,
+SUBMIT_ANSWER_TOOL = ToolSpec(
+    name="submit_answer",
+    description="Give your answer to the user, citing evidence labels from the context.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "answer": {"type": "string"},
+            "citation_ids": {
+                "type": "array",
+                "items": {"type": "string", "description": "An evidence label, e.g. C3."},
             },
         },
+        "required": ["answer", "citation_ids"],
+        "additionalProperties": False,
     },
 )
-
-CHAT_TOOLS = [
-    _tool(
-        "list_movements",
-        "List stored large moves for a ticker in a date range, with their summaries.",
-        {"ticker": _TICKER, "start_date": _DATE, "end_date": _DATE},
-    ),
-    _tool(
-        "get_movement",
-        "Get one stored move with its full ranked evidence.",
-        {"ticker": _TICKER, "date": _DATE},
-    ),
-    _tool(
-        "get_prices",
-        "Get stored daily closing prices for a ticker in a date range.",
-        {"ticker": _TICKER, "start_date": _DATE, "end_date": _DATE},
-    ),
-    _tool(
-        "analyze_ticker",
-        "Fetch prices and explain large moves for a ticker over the last N days, storing "
-        "the results. Slow: use only when stored data is missing.",
-        {"ticker": _TICKER, "lookback_days": {"type": "integer", "description": "1 to 365."}},
-    ),
-    SUBMIT_ANSWER_TOOL,
-]
 
 
 class ChatError(Exception):
@@ -141,13 +91,11 @@ class ChatService:
         settings: Settings,
         provider: ModelProvider,
         repository: Repository,
-        reports: ReportService,
         today=market_today,
     ):
         self._settings = settings
         self._provider = provider
         self._repository = repository
-        self._reports = reports
         self._today = today
 
     @property
@@ -164,21 +112,30 @@ class ChatService:
             while history and history[0][0] != "user":
                 history = history[1:]  # replayed history must start with a user turn
 
-        user_text = (
-            message if not ticker else f"[Ticker in focus: {normalize_ticker(ticker)}]\n{message}"
+        focus = normalize_ticker(ticker) if ticker else None
+        user_text = f"{FOCUS_PREFIX}{focus}]\n{message}" if focus else message
+        context = build_chat_context(
+            self._repository,
+            self._settings,
+            message,
+            focus,
+            self._previous_tickers(history),
+            self._today(),
         )
+        prompt = (
+            f"Context from the database:\n\n{context.text}\n\n"
+            f"Today's date: {self._today().isoformat()}\n\nQuestion: {user_text}"
+        )
+
         with metering() as meter:
             try:
-                raw_answer = self._run([*history, ("user", user_text)])
+                answer, citation_ids = self._answer([*history, ("user", prompt)])
             except ModelError as error:
                 raise ChatError(str(error)) from error
-        answer = str(raw_answer.get("answer") or "").strip()
-        if not answer:
-            raise ChatError("The model returned an empty answer")
-        citations = self._resolve_citations(raw_answer.get("citations") or [])
+        citations = _resolve_citations(citation_ids, context)
 
-        # Sessions and history are written only after a successful turn. Only the question
-        # and the final answer are kept; tool calls within a turn are not needed later.
+        # Sessions and history are written only after a successful turn. History keeps the
+        # question and the answer; the retrieved context is rebuilt for every question.
         if session_id is None:
             session_id = uuid.uuid4().hex
             self._repository.create_chat_session(session_id)
@@ -189,139 +146,50 @@ class ChatService:
         usage = meter.total if meter.total.calls else None
         return ChatAnswer(session_id, answer, citations, self._provider.model, usage)
 
-    def _run(self, messages: list[tuple[str, str]]) -> dict[str, Any]:
-        system = SYSTEM_PROMPT.replace(TODAY_PLACEHOLDER, self._today().isoformat())
-        conversation = self._provider.start(system=system, messages=messages, tools=CHAT_TOOLS)
-        for _ in range(MAX_CHAT_TURNS):
-            turn = conversation.step()
-            if turn.stop is StopReason.REFUSAL:
-                raise ChatError("The model declined to answer")
-            submission = next(
-                (c for c in turn.tool_calls if c.name == SUBMIT_ANSWER_TOOL.name), None
+    def _answer(self, messages: list[tuple[str, str]]) -> tuple[str, list[str]]:
+        """Exactly one model call."""
+        conversation = self._provider.start(
+            system=SYSTEM_PROMPT, messages=messages, tools=[SUBMIT_ANSWER_TOOL]
+        )
+        turn = conversation.step()
+        if turn.stop is StopReason.REFUSAL:
+            raise ChatError("The model declined to answer")
+        submission = next((c for c in turn.tool_calls if c.name == SUBMIT_ANSWER_TOOL.name), None)
+        if submission is not None and isinstance(submission.arguments, dict):
+            answer = str(submission.arguments.get("answer") or "").strip()
+            raw_ids = submission.arguments.get("citation_ids") or []
+            ids = [str(i).strip().upper() for i in raw_ids if isinstance(i, str)]
+        else:
+            answer, ids = turn.text.strip(), []  # a plain-text reply is still an answer
+        if not answer:
+            raise ChatError("The model returned an empty answer")
+        return answer, ids
+
+    def _previous_tickers(self, history: list[tuple[str, str]]) -> list[str]:
+        """Tickers from the last question, so a follow-up like "was that company news?"
+        keeps its subject."""
+        last_question = next((text for role, text in reversed(history) if role == "user"), "")
+        stored = self._repository.list_ticker_summaries(self._settings.move_threshold_pct)
+        return mentioned_tickers(last_question, stored)
+
+
+def _resolve_citations(citation_ids: list[str], context: ChatContext) -> list[Citation]:
+    citations: list[Citation] = []
+    for ref in dict.fromkeys(citation_ids):  # dedupe, keep order
+        entry = context.refs.get(ref)
+        if entry is None:
+            logger.info("Dropping unknown citation %r", ref)
+            continue
+        ranked = entry.item
+        citations.append(
+            Citation(
+                ticker=entry.ticker,
+                date=entry.date,
+                rank=ranked.rank,
+                category=ranked.category,
+                title=ranked.item.title,
+                uri=ranked.item.uri,
+                source_type=ranked.item.source_type,
             )
-            if submission is not None:
-                return submission.arguments
-            if turn.stop is StopReason.PAUSED:
-                continue
-            if not turn.tool_calls:
-                # A plain-text reply is still an answer, just without citations.
-                return {"answer": turn.text, "citations": []}
-            conversation.add_tool_results([self._run_tool(call) for call in turn.tool_calls])
-        raise ChatError(f"No answer within {MAX_CHAT_TURNS} turns")
-
-    def _run_tool(self, call: ToolCall) -> ToolResult:
-        try:
-            result = self._dispatch(call.name, call.arguments)
-        except Exception as error:
-            logger.info("Chat tool %s failed: %s", call.name, error)
-            return ToolResult(call.id, f"{type(error).__name__}: {error}", is_error=True)
-        return ToolResult(call.id, json.dumps(result))
-
-    def _dispatch(self, name: str, tool_input: dict[str, Any]) -> Any:
-        if name == "list_movements":
-            ticker = normalize_ticker(tool_input["ticker"])
-            start, end = _date_range(tool_input)
-            movements = self._repository.list_movements(
-                ticker, start, end, self._settings.move_threshold_pct
-            )
-            return [_movement_summary(m) for m in movements]
-        if name == "get_movement":
-            ticker = normalize_ticker(tool_input["ticker"])
-            movement = self._repository.get_movement(ticker, date.fromisoformat(tool_input["date"]))
-            if movement is None:
-                return {"found": False}
-            return _movement_detail(movement)
-        if name == "get_prices":
-            ticker = normalize_ticker(tool_input["ticker"])
-            start, end = _date_range(tool_input)
-            return [
-                {"date": b.date.isoformat(), "close": round(b.close, 2)}
-                for b in self._repository.get_prices(ticker, start, end)
-            ]
-        if name == "analyze_ticker":
-            ticker = normalize_ticker(tool_input["ticker"])
-            lookback = int(tool_input["lookback_days"])
-            if not 1 <= lookback <= 365:
-                raise ValueError("lookback_days must be between 1 and 365")
-            end = self._today()
-            report = self._reports.build_report(ticker, end - timedelta(days=lookback), end)
-            return {
-                "ticker": ticker,
-                "company": report.company.name,
-                "threshold_pct": report.threshold_pct,
-                "movements": [_movement_summary(m) for m in report.movements],
-            }
-        raise ValueError(f"Unknown tool '{name}'")
-
-    def _resolve_citations(self, raw: list[dict[str, Any]]) -> list[Citation]:
-        """Keeps only citations that point at evidence stored for that move."""
-        citations: list[Citation] = []
-        seen: set[tuple[str, date, str]] = set()
-        for entry in raw:
-            try:
-                ticker = normalize_ticker(entry["ticker"])
-                day = date.fromisoformat(entry["date"])
-            except (KeyError, ValueError):
-                continue
-            uri = str(entry.get("evidence_uri", ""))
-            if (ticker, day, uri) in seen:
-                continue
-            movement = self._repository.get_movement(ticker, day)
-            if movement is None or movement.explanation is None:
-                continue
-            match = next((e for e in movement.explanation.evidence if e.item.uri == uri), None)
-            if match is None:
-                continue
-            seen.add((ticker, day, uri))
-            citations.append(
-                Citation(
-                    ticker=ticker,
-                    date=day,
-                    rank=match.rank,
-                    category=match.category,
-                    title=match.item.title,
-                    uri=uri,
-                    source_type=match.item.source_type,
-                )
-            )
-        return citations
-
-
-def _date_range(tool_input: dict[str, Any]) -> tuple[date, date]:
-    start = date.fromisoformat(tool_input["start_date"])
-    end = date.fromisoformat(tool_input["end_date"])
-    if end < start:
-        raise ValueError("end_date is before start_date")
-    return start, end
-
-
-def _movement_summary(movement: Movement) -> dict[str, Any]:
-    return {
-        "date": movement.date.isoformat(),
-        "pct_change": round(movement.pct_change, 2),
-        "market_pct_change": movement.market_pct_change,
-        "status": movement.status.value,
-        "primary_driver": movement.explanation.primary_driver.value
-        if movement.explanation
-        else None,
-        "summary": movement.explanation.summary if movement.explanation else None,
-    }
-
-
-def _movement_detail(movement: Movement) -> dict[str, Any]:
-    detail = _movement_summary(movement)
-    detail["evidence"] = [
-        {
-            "rank": e.rank,
-            "relevance_score": e.relevance_score,
-            "category": e.category.value,
-            "rationale": e.rationale,
-            "type": e.item.source_type.value,
-            "title": e.item.title,
-            "uri": e.item.uri,
-            "published_at": e.item.published_at,
-            "excerpt": (e.item.excerpt or "")[:400] or None,
-        }
-        for e in (movement.explanation.evidence if movement.explanation else [])
-    ]
-    return detail
+        )
+    return citations
