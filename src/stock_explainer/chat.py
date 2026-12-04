@@ -154,7 +154,7 @@ class ChatService:
                 raise ChatSessionNotFoundError(session_id)
             stored = self._repository.get_chat_messages(session_id)[-MAX_HISTORY_MESSAGES:]
             history = [(m["role"], m["content"]) for m in stored]
-            if history and history[0][0] != "user":
+            while history and history[0][0] != "user":
                 history = history[1:]  # replayed history must start with a user turn
 
         user_text = (

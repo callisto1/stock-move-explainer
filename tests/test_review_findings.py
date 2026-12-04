@@ -167,3 +167,83 @@ def test_re_detection_updates_the_stored_threshold(tmp_path):
     repo.upsert_movement("NVDA", move, None, None, 4.0)
 
     assert repo.get_movement("NVDA", date(2026, 1, 6)).threshold_pct == 4.0
+
+
+# Round 2.
+
+
+def cached_service(tmp_path, closes: dict[int, float], today_day: int):
+    provider = FakePriceProvider()
+    provider.add(
+        "NVDA", [bar(d, c) for d, c in closes.items()], CompanyProfile("NVDA", "N", None, None)
+    )
+    repo = Repository(tmp_path / "t.db")
+    today = {"value": date(2026, 1, today_day)}
+    return PriceService(repo, provider, today=lambda: today["value"]), provider, repo, today
+
+
+def test_todays_intraday_change_does_not_trigger_a_full_refetch(tmp_path):
+    service, provider, _, _ = cached_service(tmp_path, {5: 100.0, 6: 101.0, 7: 102.0}, today_day=7)
+    service.get_bars("NVDA", date(2026, 1, 5), date(2026, 1, 7))
+
+    provider.add("NVDA", [bar(5, 100.0), bar(6, 101.0), bar(7, 103.0)])  # today moved on
+    provider.calls.clear()
+    bars = service.get_bars("NVDA", date(2026, 1, 5), date(2026, 1, 7))
+
+    assert len(provider.calls) == 1  # only the overlap + today segment, no full refetch
+    assert bars[-1].close == 103.0
+
+
+def test_empty_refetch_after_a_rebase_keeps_the_old_cache(tmp_path):
+    service, provider, repo, today = cached_service(tmp_path, {5: 200.0, 6: 202.0}, today_day=7)
+    service.get_bars("NVDA", date(2026, 1, 5), date(2026, 1, 6))
+    coverage = repo.get_coverage("NVDA")
+
+    class FlakyAfterRebase(FakePriceProvider):
+        def fetch_daily_bars(self, ticker, start, end):
+            if start == date(2025, 12, 29):  # the full-range refetch
+                return []
+            return [bar(6, 101.0), bar(8, 102.0)]  # re-based segment
+
+    service._provider = FlakyAfterRebase()
+    today["value"] = date(2026, 1, 9)
+    bars = service.get_bars("NVDA", date(2026, 1, 5), date(2026, 1, 8))
+
+    assert [b.close for b in bars] == [200.0, 202.0]  # old, consistent data still served
+    assert repo.get_coverage("NVDA") == coverage
+
+
+@pytest.mark.parametrize("body", [[], None, "x", {"error": "boom"}])
+def test_openrouter_odd_200_bodies_are_model_errors(body):
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=body))
+    provider = OpenRouterProvider("k", "m", http_client=httpx.Client(transport=transport))
+
+    with pytest.raises(ModelError):
+        provider.start("s", [("user", "u")], []).step()
+
+
+def test_non_dict_submission_arguments_are_rejected_not_fatal():
+    good = {"summary": "Beat.", "primary_driver": "company", "evidence": []}
+    provider = FakeProvider(
+        [
+            AssistantTurn(StopReason.TOOL_USE, tool_calls=[ToolCall("s", "submit_findings", None)]),
+            AssistantTurn(StopReason.TOOL_USE, tool_calls=[submit_call(good)]),
+        ]
+    )
+
+    explanation = ExplainerAgent(provider, max_turns=4, sources=[]).explain(CONTEXT)
+
+    assert explanation.summary == "Beat."
+
+
+def test_successful_refresh_clears_a_previous_error(tmp_path):
+    repo = Repository(tmp_path / "t.db")
+    movement_id = repo.upsert_movement(
+        "NVDA", DetectedMove(date(2026, 1, 6), 100.0, 105.0, 5.0), None, None, 2.0
+    )
+    repo.mark_failed(movement_id, "boom")
+
+    repo.save_explanation(movement_id, FakeExplainer().explanation)
+
+    stored = repo.get_movement("NVDA", date(2026, 1, 6))
+    assert stored.status is MovementStatus.EXPLAINED and stored.error is None

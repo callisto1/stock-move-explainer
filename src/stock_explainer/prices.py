@@ -157,14 +157,18 @@ class PriceService:
             bars = fetched[0][1]
             if not bars and self._provider.fetch_profile(ticker) is None:
                 raise TickerNotFoundError(ticker)
-        elif any(self._basis_changed(ticker, bars) for _, bars in fetched):
+        elif any(self._basis_changed(ticker, bars, *coverage) for _, bars in fetched):
             # The provider re-based its adjusted history since we cached it (a split or a
             # dividend), so old and new bars are not comparable: fetch everything again.
             logger.info("Adjusted prices for %s changed; refetching history", ticker)
-            self._repository.clear_prices(ticker)
-            start, end = min(start, coverage[0]), max(end, coverage[1])
-            fetched = [((start, end), self._provider.fetch_daily_bars(ticker, start, end))]
-            coverage = None
+            full_start, full_end = min(start, coverage[0]), max(end, coverage[1])
+            bars = self._provider.fetch_daily_bars(ticker, full_start, full_end)
+            if not bars:
+                # Keep the old, internally consistent cache rather than mixing bases.
+                logger.warning("Refetch for %s returned nothing; keeping cached prices", ticker)
+                return
+            self._repository.replace_prices(ticker, bars)
+            start, end, coverage, fetched = full_start, full_end, None, []
 
         for _, bars in fetched:
             self._repository.upsert_prices(ticker, bars)
@@ -177,8 +181,12 @@ class PriceService:
         if new_end >= new_start:
             self._repository.set_coverage(ticker, new_start, new_end)
 
-    def _basis_changed(self, ticker: str, fresh: list[PriceBar]) -> bool:
-        """True if any freshly fetched close disagrees with the cached close for that day."""
+    def _basis_changed(
+        self, ticker: str, fresh: list[PriceBar], covered_start: date, covered_end: date
+    ) -> bool:
+        """True if a freshly fetched close disagrees with the cached close for a settled day.
+        Days after the covered range (such as today's still-moving bar) are not compared."""
+        fresh = [b for b in fresh if covered_start <= b.date <= covered_end]
         if not fresh:
             return False
         cached = {

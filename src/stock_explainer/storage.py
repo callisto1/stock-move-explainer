@@ -174,10 +174,19 @@ class Repository:
             for r in rows
         ]
 
-    def clear_prices(self, ticker: str) -> None:
+    def replace_prices(self, ticker: str, bars: list[PriceBar]) -> None:
+        """Swaps all of a ticker's prices in one transaction and drops its coverage."""
         with self._connect() as conn:
             conn.execute("DELETE FROM prices WHERE ticker = ?", (ticker,))
             conn.execute("DELETE FROM price_coverage WHERE ticker = ?", (ticker,))
+            conn.executemany(
+                "INSERT INTO prices (ticker, date, open, high, low, close, volume) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (ticker, b.date.isoformat(), b.open, b.high, b.low, b.close, b.volume)
+                    for b in bars
+                ],
+            )
 
     def get_coverage(self, ticker: str) -> tuple[date, date] | None:
         with self._connect() as conn:

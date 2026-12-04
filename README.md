@@ -197,7 +197,9 @@ between them, and chat history. Today's bar is always fetched again, because the
 session may still be open; "today" is the New York date, whatever the server's timezone.
 New price segments overlap the cache by a week; if the overlapping adjusted closes differ
 (a split or dividend re-based the history), the ticker's whole range is fetched again so
-old and new prices are never mixed.
+old and new prices are never mixed. (A re-base smaller than 0.1%, such as a tiny dividend,
+is below the check's tolerance and is not detected; its effect on daily changes is
+negligible.)
 
 ## Configuration
 

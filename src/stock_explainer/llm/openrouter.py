@@ -138,8 +138,12 @@ class OpenRouterProvider:
             data = response.json()
         except ValueError as error:
             raise ModelError("OpenRouter returned a response that is not JSON") from error
+        if not isinstance(data, dict):
+            raise ModelError("OpenRouter returned an unexpected response")
         if "error" in data:  # errors can also arrive with a 200
-            raise ModelError(f"OpenRouter error: {data['error'].get('message', data['error'])}")
+            error = data["error"]
+            message = error.get("message", error) if isinstance(error, dict) else error
+            raise ModelError(f"OpenRouter error: {message}")
         if not data.get("choices"):
             raise ModelError("OpenRouter returned no choices")
         return data

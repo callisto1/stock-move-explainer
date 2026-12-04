@@ -140,7 +140,9 @@ class ExplainerAgent:
         )
 
 
-def _submission_problem(arguments: dict[str, Any]) -> str | None:
+def _submission_problem(arguments: Any) -> str | None:
+    if not isinstance(arguments, dict):
+        return "submit_findings arguments must be a JSON object. Call it again."
     if not str(arguments.get("summary") or "").strip():
         return "submit_findings needs a non-empty summary. Call it again, keeping it short."
     if not isinstance(arguments.get("evidence"), list):
