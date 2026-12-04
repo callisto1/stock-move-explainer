@@ -39,12 +39,34 @@
       <p id="ticker-empty" class="empty" hidden>Nothing stored yet. Fetch a ticker to start.</p>
     </aside>
 
+    <section class="moves-panel" aria-label="Moves">
+      <div id="moves-empty" class="moves-placeholder">
+        <h2>Moves</h2>
+        <p>Pick a stored ticker on the left, or fetch a new one, to see its large daily moves
+          and the sources behind each explanation.</p>
+      </div>
+      <div id="moves-view" hidden>
+        <div class="moves-head">
+          <div>
+            <h2 id="moves-title"></h2>
+            <p id="moves-subtitle" class="hint"></p>
+          </div>
+          <div class="segmented" role="group" aria-label="Direction">
+            <button type="button" class="seg active" data-direction="all">All</button>
+            <button type="button" class="seg" data-direction="up">Up</button>
+            <button type="button" class="seg" data-direction="down">Down</button>
+          </div>
+        </div>
+        <div id="moves-banner" class="banner" hidden></div>
+        <ol id="moves-list" class="moves-list"></ol>
+      </div>
+    </section>
+
     <section class="chat" aria-label="Chat">
       <div class="chat-head">
         <div>
           <h2>Chat</h2>
-          <p class="hint">Ask about stored moves and the news behind them. Answers cite the
-            stored evidence.</p>
+          <p class="hint">Answers use only stored moves and sources, and cite them.</p>
         </div>
         <div class="chat-controls">
           <span id="focus-chip" class="chip" hidden>
