@@ -110,6 +110,9 @@ Citations that do not match stored evidence are dropped.
 
 ## How it works
 
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes each component, the data model, and
+step-by-step sequence diagrams for `GET /tickers/{ticker}` and `POST /tickers/{ticker}/refresh`.
+
 ```
 GET /tickers/NVDA
   ├─ PriceService ── yfinance, adjusted daily bars, cached by date range

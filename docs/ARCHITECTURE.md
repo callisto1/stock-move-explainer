@@ -1,0 +1,392 @@
+# Architecture
+
+This document describes the parts of the service, what each one owns, and how a request moves
+through them. The [README](../README.md) covers setup and the API contract.
+
+## Components
+
+```mermaid
+flowchart TB
+    client(["Client: curl, demo script, /docs"])
+
+    api["HTTP API · api/<br/>validation, filters, error envelope"]
+
+    subgraph services["Services"]
+        direction LR
+        reports["ReportService<br/>detect, select, claim, explain"]
+        chat["ChatService<br/>tool loop over stored data"]
+        prices["PriceService<br/>range-aware price cache"]
+    end
+
+    agent["ExplainerAgent + EvidenceLedger<br/>tool loop, citation check, ranking"]
+
+    subgraph plugins["Pluggable"]
+        direction LR
+        subgraph signals["Signal sources"]
+            direction TB
+            market["market_context (pushed)"]
+            exa["Exa news (search_news)"]
+            spec["Specialists (consult_*)"]
+            web["Web search (Anthropic only)"]
+        end
+        subgraph providers["Model providers"]
+            direction TB
+            orouter["OpenRouter (default)"]
+            anth["Anthropic"]
+        end
+    end
+
+    repo["Repository · storage.py"]
+    db[("SQLite")]
+
+    subgraph external["External services"]
+        direction LR
+        yf["yfinance"]
+        exaapi["Exa API"]
+        orapi["OpenRouter API"]
+        anthapi["Anthropic API"]
+    end
+
+    client --> api
+    api --> reports
+    api --> chat
+    chat -->|analyze_ticker| reports
+    reports --> prices
+    reports -->|one move at a time| agent
+    agent --> signals
+    agent --> providers
+    chat --> providers
+    spec -.->|complete_json| providers
+    reports --> repo
+    chat --> repo
+    prices --> repo
+    repo --> db
+    prices --> yf
+    exa --> exaapi
+    orouter --> orapi
+    anth --> anthapi
+```
+
+| Component | Owns | Talks to |
+|---|---|---|
+| **HTTP API** (`api/`) | Routes, parameter validation, the window (`lookback_days` or `start`/`end`), filters, the response models and the `{"error": …}` envelope. No business logic. | `ReportService`, `ChatService` |
+| **ReportService** (`reports.py`) | One ticker report: fetch prices, detect moves, record them with market and sector context, choose which moves to explain, reserve them, run the agent for each in a thread pool, store results. | `PriceService`, `detect_moves`, `ExplainerAgent`, `Repository` |
+| **PriceService** (`prices.py`) | Daily bars and company profiles. Keeps one contiguous cached date range per ticker, fetches only the missing edges (with a week of overlap), refetches everything if the provider re-based adjusted prices, and always refetches today's bar. | yfinance, `Repository` |
+| **detect_moves** (`movements.py`) | The definition of a major move: close-to-close change of at least `MOVE_THRESHOLD_PCT`. Pure function. | none |
+| **ExplainerAgent** (`explainer/agent.py`) | Investigating one move: collects pushed evidence, offers the sources' tools to the model, runs the tool loop, validates `submit_findings`. | Signal sources, `ModelProvider`, ledger |
+| **EvidenceLedger / rank_findings** (`explainer/ledger.py`) | The trust boundary. Gives every piece of evidence the agent sees an id (`E1`, `E2`, …), resolves the agent's citations against it, drops anything it never saw, ranks by score, caps at 10. | none |
+| **Signal sources** (`signals/`) | Everything that can explain a move. Each one either pushes evidence before the agent starts (`collect`) or offers tools during the run (`tools`). All of them produce `EvidenceItem`s. | Exa, model providers |
+| **Model providers** (`llm/`) | A provider-neutral conversation: start with system prompt, messages and tools, then `step()`, `add_tool_results()`, `add_user_message()`. Each adapter keeps the history in its own wire format and maps stop reasons. | OpenRouter, Anthropic |
+| **ChatService** (`chat.py`) | Questions about stored data: a tool loop with read-only database tools plus `analyze_ticker`, final answer through `submit_answer`, citations checked against stored evidence, session history. | `Repository`, `ReportService`, `ModelProvider` |
+| **Repository** (`storage.py`) | All SQL. Opens a short-lived connection per operation, so one instance is safe across FastAPI's worker threads. Migrates older databases on start. | SQLite |
+| **Settings** (`config.py`) | Every tunable value, read from environment variables or `.env`. The move threshold lives here on purpose, not in the API. | none |
+
+### Wiring
+
+`api/app.py:build_services` builds everything once at start-up: the repository, the price
+service, one orchestrator provider, the signal sources (specialists get their own providers
+through a factory), the agent, the report service and the chat service. Tests build the same
+objects with fakes (`tests/fakes.py`), which is why no test needs a network or a key.
+
+## Extension points
+
+### Signal sources
+
+```mermaid
+classDiagram
+    class SignalSource {
+        +name: str
+        +collect(move) list~EvidenceItem~
+        +tools(move) list~AgentTool~
+    }
+    class AgentTool {
+        +spec: ToolSpec
+        +handler(arguments) list~EvidenceItem~
+        +server_definition: dict
+        +parse_server_result(block) list~EvidenceItem~
+    }
+    class EvidenceItem {
+        +source_type: news | market_data | document | model_analysis
+        +source_name: str
+        +uri: str
+        +title: str
+        +published_at: str
+        +excerpt: str
+        +metadata: dict
+    }
+    SignalSource <|-- MarketContextSource : pushed
+    SignalSource <|-- ExaNewsSource : search_news
+    SignalSource <|-- SpecialistSource : consult_name
+    SignalSource <|-- WebSearchSource : provider-run
+    SignalSource <|-- DocumentStoreSource : future, e.g. PDFs in a bucket
+    SignalSource ..> AgentTool : offers
+    AgentTool ..> EvidenceItem : returns
+    SignalSource ..> EvidenceItem : collects
+```
+
+A source can push evidence (cheap, always relevant, like the market comparison) or offer tools
+(query-driven, like news search), or both. A tool is either run by us (`spec` and `handler`) or
+run by the model provider (`server_definition`, such as Anthropic's web search), in which case
+`parse_server_result` turns its result blocks into evidence. The agent skips provider-run tools
+when the provider cannot run them.
+
+Adding a source means writing the class, adding a branch in `signals/registry.py` and adding
+its name to `SIGNAL_SOURCES`. Nothing downstream changes, because ranking, storage and the API
+only see `EvidenceItem`s.
+
+### Model providers
+
+The agent and chat only use `ModelProvider.start()` and the `Conversation` it returns:
+
+| Neutral type | OpenRouter (chat completions) | Anthropic (Messages API) |
+|---|---|---|
+| `ToolSpec` | `{"type": "function", "function": {…}}` | `{"name", "description", "input_schema", "strict": true}` |
+| `StopReason.TOOL_USE` | `finish_reason: "tool_calls"` | `stop_reason: "tool_use"` |
+| `StopReason.PAUSED` | (not used) | `pause_turn` (server tool still running) |
+| `ToolResult(is_error=True)` | `{"role": "tool", "content": "ERROR: …"}` | `{"type": "tool_result", "is_error": true}` |
+| Replayed history | assistant message as returned (keeps `reasoning_details`) | `response.content` as returned (keeps thinking blocks) |
+| Failures | retries 408/429/5xx and 402 "in-flight" with backoff | SDK retries; refusal fallback with `fallbacks: "default"` |
+
+Specialists use the same interface through `complete_json()`, and each one can name its own
+provider and model in `specialists.yaml`.
+
+## Data model
+
+```mermaid
+erDiagram
+    companies {
+        TEXT ticker PK
+        TEXT name
+        TEXT sector
+        TEXT industry
+    }
+    prices {
+        TEXT ticker PK
+        TEXT date PK
+        REAL open
+        REAL high
+        REAL low
+        REAL close
+        INTEGER volume
+    }
+    price_coverage {
+        TEXT ticker PK
+        TEXT start_date
+        TEXT end_date
+    }
+    movements {
+        INTEGER id PK
+        TEXT ticker
+        TEXT date
+        REAL pct_change
+        REAL market_pct_change
+        REAL sector_pct_change
+        REAL threshold_pct
+        TEXT status
+        TEXT summary
+        TEXT primary_driver
+        TEXT sources_consulted
+        TEXT error
+        INTEGER failed_attempts
+        TEXT explained_at
+    }
+    evidence_items {
+        INTEGER id PK
+        TEXT source_type
+        TEXT source_name
+        TEXT uri UK
+        TEXT title
+        TEXT published_at
+        TEXT excerpt
+        TEXT metadata
+    }
+    movement_evidence {
+        INTEGER movement_id PK, FK
+        INTEGER evidence_id PK, FK
+        INTEGER rank
+        REAL relevance_score
+        TEXT category
+        TEXT rationale
+    }
+    chat_sessions {
+        TEXT id PK
+        TEXT created_at
+    }
+    chat_messages {
+        INTEGER id PK
+        TEXT session_id FK
+        TEXT role
+        TEXT content
+    }
+    companies ||--o{ prices : "has"
+    companies ||--o| price_coverage : "cached range"
+    companies ||--o{ movements : "has"
+    movements ||--o{ movement_evidence : "ranked by"
+    evidence_items ||--o{ movement_evidence : "cited in"
+    chat_sessions ||--o{ chat_messages : "contains"
+```
+
+* `movements` is unique per `(ticker, date)`. Its `status` moves through
+  `pending → explained` or `pending → failed`. A failed move goes back to `explained` on a
+  later success. A failed refresh of an `explained` move keeps it `explained` and only sets
+  `error`.
+* `evidence_items` is unique by `uri`, so an article cited by several moves (or tickers) is
+  stored once. The ranking belongs to the link (`movement_evidence`), not to the article.
+* `price_coverage` is one contiguous range per ticker, ending yesterday at the latest, so
+  today's bar is always fetched again.
+* Chat stores only the user's message and the final answer per turn, not the tool calls in
+  between.
+
+## Request flows
+
+### `GET /tickers/{ticker}`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as Client
+    participant API as HTTP API
+    participant RS as ReportService
+    participant PS as PriceService
+    participant YF as yfinance
+    participant DB as Repository / SQLite
+    participant AG as ExplainerAgent
+    participant SRC as Signal sources
+    participant LLM as OpenRouter
+    participant EXA as Exa
+
+    C->>API: GET /tickers/NVDA?lookback_days=30&category=macro
+    API->>API: validate ticker and window
+    Note right of API: invalid -> 400 or 422 error envelope
+    API->>RS: build_report(NVDA, start, end)
+
+    RS->>PS: get_company(NVDA)
+    PS->>DB: get_company
+    alt not cached
+        PS->>YF: fetch_profile
+        Note right of PS: unknown ticker -> 404 ticker_not_found
+        PS->>DB: upsert_company
+    end
+
+    RS->>PS: get_bars(NVDA, start - 7d, end)
+    PS->>DB: get_coverage
+    alt part of the window is not cached (always true for today)
+        PS->>YF: fetch missing segments, overlapping the cache by a week
+        alt overlapping adjusted closes differ (split or dividend)
+            PS->>YF: fetch the whole range
+            PS->>DB: replace_prices (one transaction)
+        else consistent
+            PS->>DB: upsert_prices
+        end
+        PS->>DB: set_coverage (up to yesterday)
+    end
+    PS->>DB: get_prices
+    PS-->>RS: bars, plus the previous close
+
+    RS->>RS: detect_moves(bars, MOVE_THRESHOLD_PCT)
+    RS->>PS: daily_changes(SPY) and daily_changes(sector ETF)
+    Note right of PS: same cache path, a failure only drops the context
+    RS->>DB: upsert_movement for each move
+    RS->>DB: list_movements
+    RS->>RS: select moves before today that are pending, or failed fewer than<br/>MAX_EXPLAIN_ATTEMPTS times, largest first, cap at MAX_MOVES_EXPLAINED
+    RS->>RS: claim them (moves another request is explaining are skipped)
+
+    par each claimed move, up to EXPLAIN_CONCURRENCY at once
+        RS->>AG: explain(move context)
+        AG->>SRC: collect()
+        SRC-->>AG: market_context evidence (ids E1…)
+        AG->>LLM: brief + tools (search_news, consult_*, submit_findings)
+        loop until submit_findings or MAX_AGENT_TURNS
+            LLM-->>AG: tool calls
+            alt search_news
+                AG->>EXA: search(query, date range)
+                EXA-->>AG: articles, registered as evidence
+            else consult_<specialist>
+                AG->>LLM: specialist prompt (complete_json)
+                LLM-->>AG: assessment, as model_analysis evidence
+            end
+            AG->>LLM: tool results with evidence ids
+        end
+        LLM-->>AG: submit_findings(summary, driver, evidence refs)
+        AG->>AG: reject empty or truncated submission (asks again)<br/>drop refs it never showed, rank by score, top 10
+        alt explained
+            AG-->>RS: Explanation
+            RS->>DB: save_explanation (status explained, failed_attempts 0)
+        else error (provider, refusal, no submission)
+            AG-->>RS: error
+            RS->>DB: mark_failed (failed_attempts + 1)
+        end
+    end
+    RS->>RS: release claims
+
+    RS->>DB: list_movements (with ranked evidence)
+    RS-->>API: TickerReport
+    API->>API: apply filters (direction, driver, category, min_relevance), build counts
+    API-->>C: 200 TickerReport JSON
+```
+
+On a repeat request for the same window every move is already `explained`, so the selection
+step finds nothing to do: no model or Exa calls, only a quick price check against yfinance.
+
+### `POST /tickers/{ticker}/refresh`
+
+Refresh goes through the same code with one flag (`force=True`). The selection step takes every
+move before today, whatever its status, so already explained moves and moves that used up their
+retry budget are investigated again.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as Client
+    participant API as HTTP API
+    participant RS as ReportService
+    participant PS as PriceService
+    participant DB as Repository / SQLite
+    participant AG as ExplainerAgent
+    participant LLM as OpenRouter + Exa
+
+    C->>API: POST /tickers/NVDA/refresh?start=2026-11-16&end=2026-11-16
+    API->>API: validate ticker and window
+    API->>RS: refresh(NVDA, start, end)
+
+    RS->>PS: get_company, get_bars, benchmark changes
+    Note right of PS: identical to GET, mostly served from the cache
+    RS->>DB: upsert_movement for each move, then list_movements
+    RS->>RS: select every move before today, whatever its status<br/>largest first, cap at MAX_MOVES_EXPLAINED
+    RS->>RS: claim them (moves already in flight are skipped)
+
+    par each claimed move, up to EXPLAIN_CONCURRENCY at once
+        RS->>AG: explain(move context)
+        AG->>LLM: same investigation as GET (sources, tools, submit_findings)
+        LLM-->>AG: findings
+        alt success
+            AG-->>RS: new Explanation
+            RS->>DB: save_explanation: replace evidence links,<br/>status explained, error cleared, failed_attempts 0
+        else failure
+            AG-->>RS: error
+            RS->>DB: mark_failed: a move that was explained stays explained<br/>with its old evidence, only error is set
+        end
+    end
+    RS->>RS: release claims
+
+    RS->>DB: list_movements
+    RS-->>API: TickerReport
+    API-->>C: 200 TickerReport JSON (all moves, no filters, no prices)
+```
+
+Refresh is the only way to replace an explanation, and the only way to retry a move that
+failed `MAX_EXPLAIN_ATTEMPTS` times. Evidence items stay in `evidence_items` even when a refresh
+stops citing them, because other moves may still cite them.
+
+## Concurrency and failure handling
+
+| Situation | What happens |
+|---|---|
+| Several moves to explain | A thread pool runs up to `EXPLAIN_CONCURRENCY` agents at once. |
+| Two requests for the same ticker at once | Moves are claimed in an in-process set; the second request skips claimed moves and shows them as `pending`. Separate server processes do not share claims. |
+| Rate limit, provider error, OpenRouter "credit held by in-flight requests" | `OpenRouterProvider` retries up to 4 attempts with exponential backoff, honouring `Retry-After`. |
+| A tool fails (Exa down, specialist times out) | The agent returns an error tool result to the model and the investigation continues. |
+| A pushed source fails | It is skipped; the move is explained without it. |
+| The agent never submits, or the model refuses | The move is marked `failed`; GET retries it until `MAX_EXPLAIN_ATTEMPTS`. |
+| Benchmark (SPY, sector ETF) unavailable | The move is recorded without that context. |
+| Chat model fails or returns nothing | `502 chat_failed`; no session or history is written for that turn. |
