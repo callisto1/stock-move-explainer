@@ -28,9 +28,39 @@ In another terminal, `uv run python scripts/demo.py NVDA --lookback 30` prints t
 their top evidence and asks the chat endpoint two questions. Interactive API docs are at
 <http://127.0.0.1:8000/docs>.
 
-The first request for a window explains its moves, a few in parallel; for NVDA's 18 moves over
-30 days that took about two minutes and roughly $1.50 of OpenRouter credit. Asking again
-returns the stored results immediately and makes no model calls.
+A request explains at most `MAX_MOVES_EXPLAINED` (10) not-yet-explained moves, largest first,
+a few in parallel; the rest come back `pending` and are explained by the next request. NVDA
+over 30 days had 18 moves: the first request explained 10 and the second the other 8, about
+two minutes and roughly $1.50 of OpenRouter credit in total. Once a window is explained,
+asking again returns the stored results immediately and makes no model calls.
+
+### Example requests
+
+```bash
+# Prices, moves and explanations for the last 30 days
+curl -s "http://127.0.0.1:8000/tickers/NVDA?lookback_days=30"
+
+# An explicit window, down moves only, without the daily prices
+curl -s "http://127.0.0.1:8000/tickers/NVDA?start=2026-11-01&end=2026-11-30&direction=down&include_prices=false"
+
+# Only moves driven by macro news, keeping macro evidence scoring at least 0.7
+curl -s "http://127.0.0.1:8000/tickers/NVDA?lookback_days=30&driver=macro&category=macro&min_relevance=0.7&include_prices=false"
+
+# Re-investigate the moves in a window, replacing stored explanations
+curl -s -X POST "http://127.0.0.1:8000/tickers/NVDA/refresh?start=2026-11-16&end=2026-11-16"
+
+# Ask a question (starts a new chat session)
+curl -s -X POST http://127.0.0.1:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"message": "What was the biggest NVDA move recently, and why?", "ticker": "NVDA"}'
+
+# Follow up in the same session, using the session_id from the previous answer
+curl -s -X POST http://127.0.0.1:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Was that mostly company news or the wider market?", "session_id": "<session_id>"}'
+```
+
+Add `| python3 -m json.tool` to any of these to pretty-print the JSON.
 
 ## Tests
 
