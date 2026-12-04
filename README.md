@@ -24,20 +24,26 @@ cp .env.example .env        # set OPENROUTER_API_KEY and EXA_API_KEY
 uv run uvicorn stock_explainer.main:app
 ```
 
-Then open <http://127.0.0.1:8000/>. The page lists the tickers already stored (cached price
-range, moves explained, pending and failed), lets you fetch a new one, and has a chat panel
-over the stored findings, with sources shown under each answer. Clicking a ticker focuses the
-chat on it.
+Then open <http://127.0.0.1:8000/>. Three panels:
+
+* **Stored tickers**, with how many of their moves are explained, being investigated, not
+  investigated yet, or failed. Fetching a ticker returns within seconds: prices are fetched
+  and the moves listed straight away, and investigations run in the background.
+* **Moves** of the selected ticker, newest first: date, change, how the market and sector
+  moved, the main driver and the summary. Click a move to see its ranked sources (linked
+  articles, market data, specialist views), why each one matters, and what the
+  investigation cost. Moves being investigated show a spinner and fill in as they finish.
+* **Chat** about the stored findings, with sources under each answer.
 
 Alternatively, `uv run python scripts/demo.py NVDA --lookback 30` prints the moves with their
 top evidence and asks the chat endpoint two questions in the terminal. Interactive API docs
 are at <http://127.0.0.1:8000/docs>.
 
-A request explains at most `MAX_MOVES_EXPLAINED` (10) not-yet-explained moves, largest first,
-a few in parallel; the rest come back `pending` and are explained by the next request. NVDA
-over 30 days had 18 moves: the first request explained 10 and the second the other 8, about
-two minutes and roughly $1.50 of OpenRouter credit in total. Once a window is explained,
-asking again returns the stored results immediately and makes no model calls.
+Each fetch investigates at most `MAX_MOVES_EXPLAINED` (10) moves, largest first, a few in
+parallel; the UI offers "Investigate the rest" for any left over. An investigation costs
+about $0.05–0.10 (NVDA's 18 moves over 30 days came to roughly $1.50; KO's 9 moves over 180
+days to $0.62). Once moves are explained, viewing them and asking about them makes no
+investigation calls.
 
 ### Example requests
 
@@ -121,9 +127,10 @@ The response has the same shape every time; `counts` always describes the moves 
 }
 ```
 
-* `status`: `explained`; `pending` (over the per-request cap, being explained by another
-  request, or today's move while the session may still be open); or `failed`, with the
-  reason in `error`. A failed move is retried by later requests until it has failed
+* `status`: `explained`; `pending` (no explanation yet); or `failed`, with the reason in
+  `error`. `investigating` is true while an investigation of the move is running, and
+  `pending_reason` says why a pending move has none: `not_started` (over the per-request
+  cap) or `session_open` (today's move, investigated after the close). A failed move is retried by later requests until it has failed
   `MAX_EXPLAIN_ATTEMPTS` times (3); after that only `refresh` tries again.
 * `explanation.usage` is what the investigation cost (tokens, cached tokens, dollars as
   reported by OpenRouter); `total_cost_usd` adds up every attempt, failed ones and
@@ -136,6 +143,21 @@ The response has the same shape every time; `counts` always describes the moves 
 Every ticker already stored: company, cached price range, move counts by status (at the
 current threshold) and when a move was last explained. Reads the database only; nothing is
 fetched or explained. The UI's ticker list uses it.
+
+### `GET /tickers/{ticker}/moves`
+
+Every stored move for a ticker with its explanation, from the database only: it never
+fetches prices or starts an investigation, so it is safe to poll. Takes the same
+`direction`, `driver`, `category` and `min_relevance` filters. 404 if the ticker was never
+fetched.
+
+### `POST /tickers/{ticker}/investigate`
+
+Fetches prices and records the window's moves (same window parameters as the GET), then
+investigates the moves that need it **in the background** and returns `202` at once. Poll
+`/moves` to watch them fill in. `force=true` also redoes explained moves and moves whose
+retries are used up. This is what the UI's Fetch button calls; `GET /tickers/{ticker}`
+still investigates within the request, for API clients that want one blocking call.
 
 ### `POST /tickers/{ticker}/refresh`
 
@@ -248,9 +270,12 @@ Environment variables or `.env` (see `.env.example`):
 
 ## Decisions and trade-offs
 
-* **Explaining inside the GET.** One call gets everything and the cache makes repeats
-  instant, but a first call is slow. Next step: background jobs, with the GET returning
-  `pending` moves straight away.
+* **Two ways to investigate.** `GET /tickers/{ticker}` investigates within the request, so
+  an API client gets everything in one blocking call; `POST /investigate` runs the same work
+  on a background thread pool and returns at once, which the UI uses. Background work lives
+  in the server process: a restart cancels queued investigations (the moves stay
+  `pending`, and the next fetch picks them up). A job queue would make it survive restarts
+  and scale across processes.
 * **Own tool loop over a provider interface,** not a hosted agent or MCP server: it runs
   locally, works with any tool-calling model, and every external service can be faked in
   tests. A signal source could later be wrapped as an MCP server without changing the core.

@@ -70,7 +70,7 @@ flowchart TB
 |---|---|---|
 | **Web UI** (`web/`) | One static page (HTML, CSS, JavaScript; no build step) served at `/`. Lists stored tickers (`GET /tickers`), fetches new ones (`GET /tickers/{ticker}`) and chats (`POST /chat`). Model output is HTML-escaped before display and only `http(s)` links are clickable. | HTTP API |
 | **HTTP API** (`api/`) | Routes, parameter validation, the window (`lookback_days` or `start`/`end`), filters, the response models and the `{"error": …}` envelope. No business logic. | `ReportService`, `ChatService` |
-| **ReportService** (`reports.py`) | One ticker report: fetch prices, detect moves, record them with market and sector context, choose which moves to explain, reserve them, run the agent for each in a thread pool, store results. | `PriceService`, `detect_moves`, `ExplainerAgent`, `Repository` |
+| **ReportService** (`reports.py`) | Three entry points: `build_report` investigates within the request (`GET /tickers/{ticker}`), `start_investigation` hands the same work to a background thread pool and returns at once (`POST /investigate`), and `stored_report` reads the database only (`GET /moves`). It tracks which moves are being investigated, so clients can show progress. One ticker report: fetch prices, detect moves, record them with market and sector context, choose which moves to explain, reserve them, run the agent for each in a thread pool, store results. | `PriceService`, `detect_moves`, `ExplainerAgent`, `Repository` |
 | **PriceService** (`prices.py`) | Daily bars and company profiles. Keeps one contiguous cached date range per ticker, fetches only the missing edges (with a week of overlap), refetches everything if the provider re-based adjusted prices, and always refetches today's bar. | yfinance, `Repository` |
 | **detect_moves** (`movements.py`) | The definition of a major move: close-to-close change of at least `MOVE_THRESHOLD_PCT`. Pure function. | none |
 | **ExplainerAgent** (`explainer/agent.py`) | Investigating one move: collects pushed evidence, offers the sources' tools to the model, runs the tool loop, validates `submit_findings`. | Signal sources, `ModelProvider`, ledger |
@@ -389,6 +389,15 @@ sequenceDiagram
     RS-->>API: TickerReport
     API-->>C: 200 TickerReport JSON (all moves, no filters, no prices)
 ```
+
+### `POST /tickers/{ticker}/investigate` (background)
+
+The same preparation as the GET (company, prices, benchmarks, record and select moves, claim
+them), but each claimed move is submitted to a long-lived thread pool and the endpoint
+returns `202` straight away with the moves marked `investigating`. The UI then polls
+`GET /tickers/{ticker}/moves`, which reads SQLite only, every few seconds until no move is
+investigating. Claims are released as each investigation finishes. Shutting the server down
+cancels queued investigations; their moves stay `pending`.
 
 Refresh is the only way to replace an explanation, and the only way to retry a move that
 failed `MAX_EXPLAIN_ATTEMPTS` times. Evidence items stay in `evidence_items` even when a refresh
