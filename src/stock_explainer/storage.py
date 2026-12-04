@@ -174,6 +174,11 @@ class Repository:
             for r in rows
         ]
 
+    def clear_prices(self, ticker: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM prices WHERE ticker = ?", (ticker,))
+            conn.execute("DELETE FROM price_coverage WHERE ticker = ?", (ticker,))
+
     def get_coverage(self, ticker: str) -> tuple[date, date] | None:
         with self._connect() as conn:
             row = conn.execute(
@@ -208,7 +213,8 @@ class Repository:
                 "sector_pct_change, threshold_pct, status) VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(ticker, date) DO UPDATE SET pct_change = excluded.pct_change, "
                 "market_pct_change = excluded.market_pct_change, "
-                "sector_pct_change = excluded.sector_pct_change",
+                "sector_pct_change = excluded.sector_pct_change, "
+                "threshold_pct = excluded.threshold_pct",
                 (
                     ticker,
                     move.date.isoformat(),
@@ -275,10 +281,13 @@ class Repository:
             )
 
     def mark_failed(self, movement_id: int, error: str) -> None:
+        """Records a failed attempt. A move that already has an explanation keeps it."""
         with self._connect() as conn:
+            # A failed re-explanation keeps the previous explanation; only the error is new.
             conn.execute(
-                "UPDATE movements SET status = ?, error = ? WHERE id = ?",
-                (MovementStatus.FAILED.value, error, movement_id),
+                "UPDATE movements SET status = CASE WHEN status = ? THEN status ELSE ? END, "
+                "error = ? WHERE id = ?",
+                (MovementStatus.EXPLAINED.value, MovementStatus.FAILED.value, error, movement_id),
             )
 
     @staticmethod
