@@ -431,3 +431,5 @@ button.small { padding: 0.25rem 0.6rem; font-size: 0.82rem; }
   opacity: 0.8;
   margin-bottom: 0.2rem;
 }
+.chat-head { flex-wrap: wrap; }
+.chat-head > div:first-child { flex: 1 1 12rem; }

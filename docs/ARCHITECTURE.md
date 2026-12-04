@@ -220,13 +220,19 @@ erDiagram
     }
     chat_sessions {
         TEXT id PK
+        TEXT title
         TEXT created_at
+        TEXT updated_at
     }
     chat_messages {
         INTEGER id PK
         TEXT session_id FK
         TEXT role
         TEXT content
+        TEXT citations
+        TEXT usage
+        TEXT model
+        TEXT created_at
     }
     companies ||--o{ prices : "has"
     companies ||--o| price_coverage : "cached range"
@@ -250,8 +256,10 @@ erDiagram
   database is opened. Chat uses it for questions that name no ticker.
 * `explanation_usage` holds the tokens and cost of the investigation behind the current
   explanation; `total_cost_usd` accumulates every attempt.
-* Chat stores only the user's question and the final answer per turn, not the retrieved
-  context, which is rebuilt for every question.
+* Chat stores each turn: the user's question and the answer, with the answer's citations,
+  model and cost, so a reopened chat shows exactly what was answered without a model call.
+  Sessions have a title (the first question) and a last-updated time. The retrieved context
+  is not stored; it is rebuilt for every new question.
 
 ## Request flows
 

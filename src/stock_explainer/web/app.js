@@ -8,6 +8,7 @@ const POLL_MS = 3000;
 // Chats are saved on the server. The open chat's id is remembered in the browser, so a
 // reload reopens it (its messages are redrawn from storage, so nothing is hidden from view).
 const SESSION_KEY = "stock-move-explainer.chat-session";
+const FOCUS_KEY = "stock-move-explainer.ticker";
 const state = {
   sessionId: localStorage.getItem(SESSION_KEY),
   focusTicker: null,
@@ -409,6 +410,8 @@ function stopPolling() {
 
 function setFocus(ticker) {
   state.focusTicker = ticker;
+  if (ticker) localStorage.setItem(FOCUS_KEY, ticker);
+  else localStorage.removeItem(FOCUS_KEY);
   $("focus-chip").hidden = !ticker;
   $("focus-ticker").textContent = ticker || "";
   document.querySelectorAll(".ticker-card").forEach((card) => {
@@ -514,6 +517,9 @@ async function openChat(sessionId) {
       }
     }
     if (!detail.messages.length) showWelcome();
+    // Show the moves of the ticker the conversation was last about.
+    const lastTicker = [...detail.messages].reverse().find((m) => m.ticker)?.ticker;
+    if (lastTicker && lastTicker !== state.focusTicker) selectTicker(lastTicker);
   } catch {
     // The chat was deleted (or the database reset): start fresh.
     setSession(null);
@@ -642,6 +648,9 @@ $("history-list").addEventListener("click", (event) => {
   if (open) openChat(open.dataset.session);
 });
 
+const savedTicker = localStorage.getItem(FOCUS_KEY);
+loadTickers().then(() => {
+  if (savedTicker) selectTicker(savedTicker);
+});
 if (state.sessionId) openChat(state.sessionId);
 else showWelcome();
-loadTickers();

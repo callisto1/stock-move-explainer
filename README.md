@@ -33,7 +33,9 @@ Then open <http://127.0.0.1:8000/>. Three panels:
   moved, the main driver and the summary. Click a move to see its ranked sources (linked
   articles, market data, specialist views), why each one matters, and what the
   investigation cost. Moves being investigated show a spinner and fill in as they finish.
-* **Chat** about the stored findings, with sources under each answer.
+* **Chat** about the stored findings, with sources under each answer. Chats are saved:
+  **History** lists them, reopening one redraws its answers and sources from the database
+  (no model call), and a reload brings back the chat and ticker you had open.
 
 Alternatively, `uv run python scripts/demo.py NVDA --lookback 30` prints the moves with their
 top evidence and asks the chat endpoint two questions in the terminal. Interactive API docs
@@ -179,6 +181,14 @@ investigation: if a ticker is not stored or a move is not explained yet, the ans
 A typical question costs about $0.01–0.03. Chat has its own model (`CHAT_PROVIDER`,
 `CHAT_MODEL`): an OpenAI model through OpenRouter by default, separate from the Claude
 model that investigates moves.
+
+### Saved chats
+
+* `GET /chat/sessions`: saved chats, most recently active first, each titled by its first
+  question.
+* `GET /chat/sessions/{id}`: a chat's messages; each answer keeps the citations, model and
+  cost it had when it was given. Reads the database only.
+* `DELETE /chat/sessions/{id}`: deletes a chat (`204`).
 
 ### Errors
 
