@@ -17,6 +17,7 @@ from stock_explainer.llm.base import (
     ToolResult,
     ToolSpec,
 )
+from stock_explainer.llm.usage import Usage, record_usage
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 APP_TITLE = "Stock Move Explainer"
@@ -133,6 +134,11 @@ class OpenRouterProvider:
             "reasoning": {"effort": self._effort},
             **body,
         }
+        if self.model.startswith("anthropic/"):
+            # Automatic prompt caching: OpenRouter moves the cache breakpoint forward as the
+            # conversation grows, so each agent turn re-reads earlier turns at ~10% of the
+            # input price. OpenAI models cache automatically without this.
+            payload["cache_control"] = {"type": "ephemeral"}
         response = self._post_with_retries(payload, timeout_seconds)
         try:
             data = response.json()
@@ -146,6 +152,7 @@ class OpenRouterProvider:
             raise ModelError(f"OpenRouter error: {message}")
         if not data.get("choices"):
             raise ModelError("OpenRouter returned no choices")
+        record_usage(_usage(data.get("usage")))
         return data
 
     def _post_with_retries(
@@ -197,6 +204,20 @@ class OpenRouterProvider:
         if choice.get("finish_reason") == "length":
             raise ModelError("The model's answer was cut off")
         return _parse_json(choice["message"].get("content"))
+
+
+def _usage(raw: Any) -> Usage:
+    if not isinstance(raw, dict):
+        return Usage()
+    details = raw.get("prompt_tokens_details") or {}
+    cost = raw.get("cost")
+    return Usage(
+        input_tokens=int(raw.get("prompt_tokens") or 0),
+        output_tokens=int(raw.get("completion_tokens") or 0),
+        cached_input_tokens=int(details.get("cached_tokens") or 0),
+        cache_write_tokens=int(details.get("cache_write_tokens") or 0),
+        cost_usd=float(cost) if isinstance(cost, int | float) else None,
+    )
 
 
 def _is_transient(status_code: int, message: str) -> bool:

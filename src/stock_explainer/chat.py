@@ -18,6 +18,7 @@ from stock_explainer.llm import (
     ToolResult,
     ToolSpec,
 )
+from stock_explainer.llm.usage import Usage, metering
 from stock_explainer.prices import market_today
 from stock_explainer.reports import ReportService
 from stock_explainer.storage import Repository
@@ -130,6 +131,8 @@ class ChatAnswer:
     session_id: str
     answer: str
     citations: list[Citation]
+    model: str
+    usage: Usage | None
 
 
 class ChatService:
@@ -164,10 +167,11 @@ class ChatService:
         user_text = (
             message if not ticker else f"[Ticker in focus: {normalize_ticker(ticker)}]\n{message}"
         )
-        try:
-            raw_answer = self._run([*history, ("user", user_text)])
-        except ModelError as error:
-            raise ChatError(str(error)) from error
+        with metering() as meter:
+            try:
+                raw_answer = self._run([*history, ("user", user_text)])
+            except ModelError as error:
+                raise ChatError(str(error)) from error
         answer = str(raw_answer.get("answer") or "").strip()
         if not answer:
             raise ChatError("The model returned an empty answer")
@@ -182,7 +186,8 @@ class ChatService:
             session_id,
             [{"role": "user", "content": user_text}, {"role": "assistant", "content": answer}],
         )
-        return ChatAnswer(session_id, answer, citations)
+        usage = meter.total if meter.total.calls else None
+        return ChatAnswer(session_id, answer, citations, self._provider.model, usage)
 
     def _run(self, messages: list[tuple[str, str]]) -> dict[str, Any]:
         system = SYSTEM_PROMPT.replace(TODAY_PLACEHOLDER, self._today().isoformat())

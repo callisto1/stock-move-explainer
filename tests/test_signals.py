@@ -289,3 +289,16 @@ def test_chat_model_can_be_overridden():
 
     assert settings.resolved_chat_model == "claude-opus-5-5"
     assert Settings(chat_model="openai/gpt-6.2-astra").resolved_chat_model == "openai/gpt-6.2-astra"
+
+
+def test_news_tool_definition_is_the_same_for_every_move_so_it_can_be_cached():
+    source = ExaNewsSource("key", 3)
+    other = MoveContext(
+        company=CompanyProfile("AMD", "AMD", "Technology", "Semiconductors"),
+        move=DetectedMove(date(2025, 1, 9), 100.0, 90.0, -10.0),
+        market_pct_change=None,
+        sector_etf=None,
+        sector_pct_change=None,
+    )
+
+    assert source.tools(context())[0].spec == source.tools(other)[0].spec

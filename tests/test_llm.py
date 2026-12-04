@@ -349,3 +349,62 @@ def test_openrouter_honours_retry_after():
     retrying_openrouter(stub, sleeps).start("s", [("user", "u")], []).step()
 
     assert sleeps == [7.0]
+
+
+# --- usage and prompt caching ----------------------------------------------------------
+
+
+def test_openrouter_records_usage_and_cost_for_each_call():
+    from stock_explainer.llm.usage import metering
+
+    reply = completion({"role": "assistant", "content": "ok"}, "stop")
+    reply[1]["usage"] = {
+        "prompt_tokens": 1200,
+        "completion_tokens": 80,
+        "cost": 0.0123,
+        "prompt_tokens_details": {"cached_tokens": 1000, "cache_write_tokens": 0},
+    }
+    stub = OpenRouterStub(reply)
+
+    with metering() as meter:
+        openrouter(stub).start("s", [("user", "u")], []).step()
+
+    total = meter.total
+    assert (total.input_tokens, total.output_tokens, total.cached_input_tokens) == (1200, 80, 1000)
+    assert total.cost_usd == 0.0123
+
+
+def test_openrouter_turns_on_prompt_caching_for_claude_models_only():
+    claude = OpenRouterStub(completion({"role": "assistant", "content": "ok"}, "stop"))
+    openrouter(claude).start("s", [("user", "u")], []).step()
+    gpt_stub = OpenRouterStub(completion({"role": "assistant", "content": "ok"}, "stop"))
+    gpt = OpenRouterProvider(
+        "k", "openai/gpt-6.2-sol", http_client=httpx.Client(transport=httpx.MockTransport(gpt_stub))
+    )
+    gpt.start("s", [("user", "u")], []).step()
+
+    assert claude.requests[0]["body"]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in gpt_stub.requests[0]["body"]  # OpenAI caches automatically
+
+
+def test_anthropic_records_usage_and_turns_on_caching():
+    from types import SimpleNamespace
+
+    from stock_explainer.llm.usage import metering
+
+    reply = response("end_turn", text("ok"))
+    reply.usage = SimpleNamespace(
+        input_tokens=300,
+        output_tokens=40,
+        cache_read_input_tokens=900,
+        cache_creation_input_tokens=0,
+    )
+    client = FakeAnthropic([reply])
+
+    with metering() as meter:
+        AnthropicProvider(client, "m").start("s", [("user", "u")], []).step()
+
+    assert client.requests[0]["cache_control"] == {"type": "ephemeral"}
+    # Anthropic reports uncached input separately; totals include the cached part.
+    assert (meter.total.input_tokens, meter.total.cached_input_tokens) == (1200, 900)
+    assert meter.total.cost_usd is None  # the Messages API does not report cost

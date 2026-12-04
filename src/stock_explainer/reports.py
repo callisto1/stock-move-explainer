@@ -5,7 +5,7 @@ import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from typing import Protocol
 
@@ -20,6 +20,7 @@ from stock_explainer.domain import (
     PriceBar,
     TickerSummary,
 )
+from stock_explainer.llm.usage import Usage, metering
 from stock_explainer.movements import detect_moves
 from stock_explainer.prices import MARKET_BENCHMARK, PriceService, market_today, sector_etf_for
 from stock_explainer.storage import Repository
@@ -154,13 +155,37 @@ class ReportService:
             list(pool.map(lambda pair: self._explain_one(*pair), contexts))
 
     def _explain_one(self, movement: Movement, context: MoveContext) -> None:
-        try:
-            explanation = self._explainer.explain(context)
-        except Exception as error:  # one bad move must not fail the whole report
-            logger.warning("Explaining %s %s failed", movement.ticker, movement.date, exc_info=True)
-            self._repository.mark_failed(movement.id, str(error) or type(error).__name__)
-            return
-        self._repository.save_explanation(movement.id, explanation)
+        # Every model call made for this move (agent turns, specialists) is metered, so the
+        # cost is recorded whether the investigation succeeds or fails.
+        with metering() as meter:
+            try:
+                explanation = self._explainer.explain(context)
+            except Exception as error:  # one bad move must not fail the whole report
+                logger.warning(
+                    "Explaining %s %s failed", movement.ticker, movement.date, exc_info=True
+                )
+                self._repository.mark_failed(
+                    movement.id, str(error) or type(error).__name__, meter.total.cost_usd
+                )
+                return
+        usage = meter.total if meter.total.calls else None
+        logger.info(
+            "Explained %s %s: %s",
+            movement.ticker,
+            movement.date,
+            _describe(usage),
+        )
+        self._repository.save_explanation(movement.id, replace(explanation, usage=usage))
+
+
+def _describe(usage: Usage | None) -> str:
+    if usage is None:
+        return "no model calls"
+    cost = f"${usage.cost_usd:.4f}" if usage.cost_usd is not None else "cost unknown"
+    return (
+        f"{usage.calls} calls, {usage.input_tokens} input tokens "
+        f"({usage.cached_input_tokens} cached), {usage.output_tokens} output tokens, {cost}"
+    )
 
 
 def _context(

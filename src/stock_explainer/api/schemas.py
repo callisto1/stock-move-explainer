@@ -16,6 +16,7 @@ from stock_explainer.domain import (
     SourceType,
     TickerSummary,
 )
+from stock_explainer.llm.usage import Usage
 from stock_explainer.reports import TickerReport
 
 
@@ -54,11 +55,30 @@ class EvidenceOut(BaseModel):
         )
 
 
+class UsageOut(BaseModel):
+    input_tokens: int
+    output_tokens: int
+    cached_input_tokens: int = Field(description="Input tokens read from the prompt cache.")
+    cost_usd: float | None = Field(description="None when the provider does not report cost.")
+
+    @classmethod
+    def from_domain(cls, usage: Usage | None) -> "UsageOut | None":
+        if usage is None:
+            return None
+        return cls(
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cached_input_tokens=usage.cached_input_tokens,
+            cost_usd=usage.cost_usd,
+        )
+
+
 class ExplanationOut(BaseModel):
     summary: str
     primary_driver: PrimaryDriver
     sources_consulted: list[str]
     evidence: list[EvidenceOut]
+    usage: UsageOut | None = Field(description="Model usage of the investigation.")
 
 
 class MovementOut(BaseModel):
@@ -71,6 +91,7 @@ class MovementOut(BaseModel):
     explanation: ExplanationOut | None
     error: str | None
     failed_attempts: int
+    total_cost_usd: float = Field(description="All attempts, failed ones and refreshes included.")
 
     @classmethod
     def from_domain(
@@ -89,6 +110,7 @@ class MovementOut(BaseModel):
                 primary_driver=movement.explanation.primary_driver,
                 sources_consulted=movement.explanation.sources_consulted,
                 evidence=evidence,
+                usage=UsageOut.from_domain(movement.explanation.usage),
             )
         return cls(
             date=movement.date,
@@ -100,6 +122,7 @@ class MovementOut(BaseModel):
             explanation=explanation,
             error=movement.error,
             failed_attempts=movement.failed_attempts,
+            total_cost_usd=round(movement.total_cost_usd, 6),
         )
 
 
@@ -133,6 +156,7 @@ class TickerReportOut(BaseModel):
     window: WindowOut
     threshold_pct: float
     counts: CountsOut
+    total_cost_usd: float = Field(description="Model spend on the moves returned.")
     prices: list[PriceOut]
     movements: list[MovementOut]
 
@@ -176,6 +200,7 @@ def report_out(
             pending=sum(m.status is MovementStatus.PENDING for m in movements),
             failed=sum(m.status is MovementStatus.FAILED for m in movements),
         ),
+        total_cost_usd=round(sum(m.total_cost_usd for m in movements), 6),
         prices=[
             PriceOut(
                 date=b.date,
@@ -208,6 +233,7 @@ class TickerSummaryOut(BaseModel):
     cached_to: date | None = Field(description="Last settled day of cached prices.")
     counts: MoveCountsOut
     last_explained_at: str | None
+    total_cost_usd: float
 
     @classmethod
     def from_domain(cls, summary: TickerSummary) -> "TickerSummaryOut":
@@ -224,6 +250,7 @@ class TickerSummaryOut(BaseModel):
                 failed=summary.failed,
             ),
             last_explained_at=summary.last_explained_at,
+            total_cost_usd=round(summary.total_cost_usd, 6),
         )
 
 
@@ -251,6 +278,8 @@ class ChatResponse(BaseModel):
     session_id: str
     answer: str
     citations: list[CitationOut]
+    model: str
+    usage: UsageOut | None
 
 
 class ErrorBody(BaseModel):

@@ -171,7 +171,9 @@ def test_database_from_an_earlier_version_gains_new_columns(tmp_path):
 
     repo = Repository(path)
 
-    assert repo.get_movement("NVDA", date(2026, 3, 3)).failed_attempts == 0
+    migrated = repo.get_movement("NVDA", date(2026, 3, 3))
+    assert migrated.failed_attempts == 0
+    assert migrated.total_cost_usd == 0.0
 
 
 def test_ticker_summaries_count_moves_by_status_at_the_current_threshold(repo):

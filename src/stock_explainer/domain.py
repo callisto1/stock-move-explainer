@@ -5,6 +5,8 @@ from datetime import date
 from enum import StrEnum
 from typing import Any
 
+from stock_explainer.llm.usage import Usage
+
 
 class Direction(StrEnum):
     UP = "up"
@@ -110,6 +112,7 @@ class Explanation:
     primary_driver: PrimaryDriver
     evidence: list[RankedEvidence]
     sources_consulted: list[str]
+    usage: Usage | None = None  # model usage of the investigation that produced it
 
 
 @dataclass(frozen=True)
@@ -126,6 +129,7 @@ class TickerSummary:
     pending: int
     failed: int
     last_explained_at: str | None
+    total_cost_usd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -143,6 +147,7 @@ class Movement:
     explanation: Explanation | None = None
     error: str | None = None
     failed_attempts: int = 0
+    total_cost_usd: float = 0.0  # every attempt, failed ones and refreshes included
 
     @property
     def direction(self) -> Direction:

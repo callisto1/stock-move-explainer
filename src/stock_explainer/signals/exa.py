@@ -1,6 +1,6 @@
 """Searchable signal: Exa news search, which supports real published-date filters."""
 
-from datetime import date, timedelta
+from datetime import date
 from typing import Any
 
 import httpx
@@ -28,8 +28,8 @@ class ExaNewsSource(SignalSource):
         self._http = http_client or httpx.Client(timeout=30.0)
 
     def tools(self, context: MoveContext) -> list[AgentTool]:
-        default_start = (context.move.date - timedelta(days=3)).isoformat()
-        default_end = (context.move.date + timedelta(days=1)).isoformat()
+        # The definition is identical for every move (no dates in it), so the tools part of
+        # the prompt stays cacheable across investigations. The brief suggests the dates.
         return [
             AgentTool(
                 spec=ToolSpec(
@@ -38,8 +38,7 @@ class ExaNewsSource(SignalSource):
                         "Search news articles published within a date range (Exa). Use it for "
                         "company news, competitor or industry news, and macro or political news. "
                         "Run separate, specific queries for each angle. Results include an "
-                        "evidence id to cite in submit_findings. Suggested range for this move: "
-                        f"{default_start} to {default_end}."
+                        "evidence id to cite in submit_findings."
                     ),
                     parameters={
                         "type": "object",

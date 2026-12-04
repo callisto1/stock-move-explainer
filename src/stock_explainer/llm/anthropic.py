@@ -11,6 +11,7 @@ from stock_explainer.llm.base import (
     ToolResult,
     ToolSpec,
 )
+from stock_explainer.llm.usage import Usage, record_usage
 
 # Server-side refusal fallback: if the model declines, the API retries on a fallback model
 # inside the same call.
@@ -102,14 +103,17 @@ class AnthropicProvider:
         if timeout_seconds is not None:
             client = client.with_options(timeout=timeout_seconds)
         output_config = {"effort": self._effort, **kwargs.pop("output_config", {})}
-        return client.beta.messages.create(
+        response = client.beta.messages.create(
             model=self.model,
             max_tokens=MAX_OUTPUT_TOKENS,
             output_config=output_config,
+            cache_control={"type": "ephemeral"},  # automatic prompt caching
             betas=[FALLBACK_BETA],
             fallbacks="default",
             **kwargs,
         )
+        record_usage(_usage(getattr(response, "usage", None)))
+        return response
 
     def complete_json(self, system, user, schema, timeout_seconds) -> dict[str, Any]:
         response = self.create(
@@ -124,6 +128,22 @@ class AnthropicProvider:
             raise ModelError("The model's answer was cut off")
         text = next((b.text for b in response.content if b.type == "text"), None)
         return _parse_json(text)
+
+
+def _usage(raw: Any) -> Usage:
+    if raw is None:
+        return Usage()
+    uncached = int(getattr(raw, "input_tokens", 0) or 0)
+    cache_read = int(getattr(raw, "cache_read_input_tokens", 0) or 0)
+    cache_write = int(getattr(raw, "cache_creation_input_tokens", 0) or 0)
+    return Usage(
+        # Anthropic reports uncached, cache-read and cache-write tokens separately.
+        input_tokens=uncached + cache_read + cache_write,
+        output_tokens=int(getattr(raw, "output_tokens", 0) or 0),
+        cached_input_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        cost_usd=None,  # the Messages API does not report cost
+    )
 
 
 def _parse_json(text: str | None) -> dict[str, Any]:

@@ -21,6 +21,7 @@ from stock_explainer.api.schemas import (
     TickerListOut,
     TickerReportOut,
     TickerSummaryOut,
+    UsageOut,
     report_out,
 )
 from stock_explainer.chat import ChatError, ChatService, ChatSessionNotFoundError
@@ -259,6 +260,8 @@ def create_app(services: Services | None = None) -> FastAPI:
                 )
                 for c in answer.citations
             ],
+            model=answer.model,
+            usage=UsageOut.from_domain(answer.usage),
         )
 
     return app

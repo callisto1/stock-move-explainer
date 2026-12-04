@@ -4,6 +4,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import asdict
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from stock_explainer.domain import (
     SourceType,
     TickerSummary,
 )
+from stock_explainer.llm.usage import Usage
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS companies (
@@ -63,6 +65,8 @@ CREATE TABLE IF NOT EXISTS movements (
     sources_consulted TEXT,
     error TEXT,
     failed_attempts INTEGER NOT NULL DEFAULT 0,
+    explanation_usage TEXT,
+    total_cost_usd REAL NOT NULL DEFAULT 0,
     explained_at TEXT,
     UNIQUE (ticker, date)
 );
@@ -102,6 +106,22 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 """
 
 
+# Columns added after the first release, in the order they were added.
+MOVEMENT_COLUMNS_ADDED_LATER = [
+    ("failed_attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("explanation_usage", "TEXT"),
+    ("total_cost_usd", "REAL NOT NULL DEFAULT 0"),
+]
+
+
+def _usage_to_json(usage: Usage | None) -> str | None:
+    return json.dumps(asdict(usage)) if usage is not None else None
+
+
+def _usage_from_json(raw: str | None) -> Usage | None:
+    return Usage(**json.loads(raw)) if raw else None
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
@@ -121,10 +141,9 @@ class Repository:
     def _migrate(conn: sqlite3.Connection) -> None:
         """Brings databases created by earlier versions up to the current schema."""
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(movements)")}
-        if "failed_attempts" not in columns:
-            conn.execute(
-                "ALTER TABLE movements ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0"
-            )
+        for name, definition in MOVEMENT_COLUMNS_ADDED_LATER:
+            if name not in columns:
+                conn.execute(f"ALTER TABLE movements ADD COLUMN {name} {definition}")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -158,7 +177,8 @@ class Repository:
                 "COALESCE(SUM(m.status = 'explained'), 0) AS explained, "
                 "COALESCE(SUM(m.status = 'pending'), 0) AS pending, "
                 "COALESCE(SUM(m.status = 'failed'), 0) AS failed, "
-                "MAX(m.explained_at) AS last_explained_at "
+                "MAX(m.explained_at) AS last_explained_at, "
+                "COALESCE(SUM(m.total_cost_usd), 0) AS total_cost_usd "
                 "FROM companies c "
                 "LEFT JOIN price_coverage pc ON pc.ticker = c.ticker "
                 "LEFT JOIN movements m ON m.ticker = c.ticker AND ABS(m.pct_change) >= ? "
@@ -178,6 +198,7 @@ class Repository:
                 pending=r["pending"],
                 failed=r["failed"],
                 last_explained_at=r["last_explained_at"],
+                total_cost_usd=r["total_cost_usd"],
             )
             for r in rows
         ]
@@ -322,28 +343,39 @@ class Repository:
                         ranked.rationale,
                     ),
                 )
+            cost = explanation.usage.cost_usd if explanation.usage else None
             conn.execute(
                 "UPDATE movements SET status = ?, summary = ?, primary_driver = ?, "
-                "sources_consulted = ?, error = NULL, failed_attempts = 0, explained_at = ? "
-                "WHERE id = ?",
+                "sources_consulted = ?, error = NULL, failed_attempts = 0, explained_at = ?, "
+                "explanation_usage = ?, total_cost_usd = total_cost_usd + ? WHERE id = ?",
                 (
                     MovementStatus.EXPLAINED.value,
                     explanation.summary,
                     explanation.primary_driver.value,
                     json.dumps(explanation.sources_consulted),
                     _now(),
+                    _usage_to_json(explanation.usage),
+                    cost or 0.0,
                     movement_id,
                 ),
             )
 
-    def mark_failed(self, movement_id: int, error: str) -> None:
-        """Records a failed attempt. A move that already has an explanation keeps it."""
+    def mark_failed(self, movement_id: int, error: str, cost_usd: float | None = None) -> None:
+        """Records a failed attempt and what it cost. A move that already has an explanation
+        keeps it."""
         with self._connect() as conn:
             # A failed re-explanation keeps the previous explanation; only the error is new.
             conn.execute(
                 "UPDATE movements SET status = CASE WHEN status = ? THEN status ELSE ? END, "
-                "error = ?, failed_attempts = failed_attempts + 1 WHERE id = ?",
-                (MovementStatus.EXPLAINED.value, MovementStatus.FAILED.value, error, movement_id),
+                "error = ?, failed_attempts = failed_attempts + 1, "
+                "total_cost_usd = total_cost_usd + ? WHERE id = ?",
+                (
+                    MovementStatus.EXPLAINED.value,
+                    MovementStatus.FAILED.value,
+                    error,
+                    cost_usd or 0.0,
+                    movement_id,
+                ),
             )
 
     @staticmethod
@@ -385,6 +417,7 @@ class Repository:
                 primary_driver=PrimaryDriver(row["primary_driver"]),
                 evidence=[_ranked_evidence_from_row(r) for r in evidence_rows],
                 sources_consulted=json.loads(row["sources_consulted"] or "[]"),
+                usage=_usage_from_json(row["explanation_usage"]),
             )
         return Movement(
             id=row["id"],
@@ -398,6 +431,7 @@ class Repository:
             explanation=explanation,
             error=row["error"],
             failed_attempts=row["failed_attempts"],
+            total_cost_usd=row["total_cost_usd"],
         )
 
     # --- chat ------------------------------------------------------------------

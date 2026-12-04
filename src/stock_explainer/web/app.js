@@ -65,6 +65,24 @@ function formatDate(iso) {
   });
 }
 
+function formatCost(usd) {
+  if (usd === null || usd === undefined) return "cost unknown";
+  return usd > 0 && usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
+}
+
+function formatTokens(n) {
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+}
+
+function renderUsage(model, usage) {
+  if (!usage) return "";
+  const cached = usage.cached_input_tokens
+    ? ` (${formatTokens(usage.cached_input_tokens)} cached)`
+    : "";
+  return `<div class="usage">${escapeHtml(model)} · ${formatTokens(usage.input_tokens)} in${cached}
+    · ${formatTokens(usage.output_tokens)} out · ${formatCost(usage.cost_usd)}</div>`;
+}
+
 function formatTimestamp(iso) {
   if (!iso) return "never";
   return new Date(iso).toLocaleString(undefined, {
@@ -107,7 +125,8 @@ function renderTicker(t) {
         </div>
         <div class="range">Prices ${formatDate(t.cached_from)} – ${formatDate(t.cached_to)}</div>
         <div class="counts">${chips}</div>
-        <div class="updated">Last explained ${formatTimestamp(t.last_explained_at)}</div>
+        <div class="updated">Last explained ${formatTimestamp(t.last_explained_at)}
+          · ${formatCost(t.total_cost_usd)} spent</div>
       </button>
     </li>`;
 }
@@ -132,7 +151,8 @@ async function fetchTicker(event) {
     const c = report.counts;
     status.textContent =
       `${report.ticker}: ${c.movements} moves of ${report.threshold_pct}% or more ` +
-      `(${c.explained} explained, ${c.pending} pending, ${c.failed} failed).` +
+      `(${c.explained} explained, ${c.pending} pending, ${c.failed} failed), ` +
+      `${formatCost(report.total_cost_usd)} spent on them so far.` +
       (c.pending ? " Fetch again to explain the pending ones." : "");
     $("ticker-input").value = "";
     setFocus(report.ticker);
@@ -208,7 +228,10 @@ async function sendMessage(event) {
     });
     state.sessionId = answer.session_id;
     pending.className = "message assistant";
-    pending.innerHTML = renderMarkdown(answer.answer) + renderCitations(answer.citations);
+    pending.innerHTML =
+      renderMarkdown(answer.answer) +
+      renderCitations(answer.citations) +
+      renderUsage(answer.model, answer.usage);
     loadTickers(); // the chat may have analysed a new ticker
   } catch (error) {
     pending.className = "message assistant error";

@@ -251,3 +251,45 @@ def test_a_move_being_explained_by_another_request_is_not_explained_twice(tmp_pa
     assert movement.status is MovementStatus.PENDING
     [movement] = service.build_report("NVDA", *window).movements
     assert movement.status is MovementStatus.EXPLAINED
+
+
+# --- cost tracking -------------------------------------------------------------------
+
+
+class MeteredExplainer(FakeExplainer):
+    """Records model usage the way a real provider would, then explains or fails."""
+
+    def __init__(self, cost: float, error: Exception | None = None):
+        super().__init__(error=error)
+        self.cost = cost
+
+    def explain(self, context):
+        from stock_explainer.llm.usage import Usage, record_usage
+
+        record_usage(Usage(1000, 100, 400, 0, self.cost))
+        record_usage(Usage(500, 50, 0, 0, self.cost))
+        return super().explain(context)
+
+
+def test_explanation_cost_is_stored_with_the_move(tmp_path, provider):
+    service = make_service(tmp_path, provider, MeteredExplainer(cost=0.01))
+
+    [movement] = service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4)).movements
+
+    usage = movement.explanation.usage
+    assert (usage.input_tokens, usage.output_tokens, usage.cached_input_tokens) == (1500, 150, 400)
+    assert usage.cost_usd == pytest.approx(0.02)
+    assert movement.total_cost_usd == pytest.approx(0.02)
+
+
+def test_total_cost_includes_failed_attempts_and_refreshes(tmp_path, provider):
+    explainer = MeteredExplainer(cost=0.01, error=ExplanationError("gave up"))
+    service = make_service(tmp_path, provider, explainer)
+    service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4))  # failed: $0.02
+
+    explainer.error = None
+    service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4))  # explained: $0.02
+    [movement] = service.refresh("NVDA", date(2026, 3, 4), date(2026, 3, 4)).movements  # $0.02
+
+    assert movement.explanation.usage.cost_usd == pytest.approx(0.02)
+    assert movement.total_cost_usd == pytest.approx(0.06)

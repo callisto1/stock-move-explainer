@@ -111,6 +111,7 @@ def test_report_has_the_documented_shape(client):
     first = body["movements"][0]
     assert set(first) == {
         "failed_attempts",
+        "total_cost_usd",
         "date",
         "pct_change",
         "direction",
@@ -442,3 +443,38 @@ def test_build_services_gives_chat_its_own_provider_and_model(tmp_path):
     )
 
     assert services.chat.model_name == "openai/gpt-6.2-sol"
+
+
+# --- costs in responses --------------------------------------------------------------
+
+
+def test_movement_and_ticker_list_report_costs(client):
+    body = client.get("/tickers/NVDA", params={"start": "2026-03-02"}).json()
+
+    first = body["movements"][0]
+    assert first["total_cost_usd"] == 0.0
+    assert first["explanation"]["usage"] is None  # FakeExplainer makes no model calls
+    assert body["total_cost_usd"] == 0.0
+    [nvda] = client.get("/tickers").json()["tickers"]
+    assert nvda["total_cost_usd"] == 0.0
+
+
+def test_chat_response_reports_model_and_usage(client, model):
+    from stock_explainer.llm.usage import Usage, record_usage
+
+    class MeteredTurns(list):
+        def pop(self, index=-1):
+            record_usage(Usage(2000, 120, 1500, 0, 0.004))
+            return super().pop(index)
+
+    model.turns = MeteredTurns([answer("Hi.")])
+
+    body = client.post("/chat", json={"message": "Hello"}).json()
+
+    assert body["model"] == "fake-model"
+    assert body["usage"] == {
+        "input_tokens": 2000,
+        "output_tokens": 120,
+        "cached_input_tokens": 1500,
+        "cost_usd": 0.004,
+    }

@@ -1,6 +1,7 @@
 """Prompt and tool schema for the orchestrator agent."""
 
 import json
+from datetime import timedelta
 
 from stock_explainer.domain import EvidenceItem, MoveContext
 from stock_explainer.llm import ToolSpec
@@ -97,6 +98,9 @@ def move_brief(
         )
     available = ", ".join(tool_names) if tool_names else "none"
     lines.append(f"\nResearch tools available: {available}.")
+    search_from = (context.move.date - timedelta(days=3)).isoformat()
+    search_to = (context.move.date + timedelta(days=1)).isoformat()
+    lines.append(f"Suggested news date range: {search_from} to {search_to}.")
     specialists = [name for name in tool_names if name.startswith(SPECIALIST_TOOL_PREFIX)]
     if specialists:
         lines.append(
