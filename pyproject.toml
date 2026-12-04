@@ -1,0 +1,35 @@
+[project]
+name = "stock-explainer"
+version = "0.1.0"
+description = "Explains major stock price moves using news and other pluggable signals"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.17.0",
+    "fastapi>=0.165.1",
+    "httpx>=0.29.0",
+    "pydantic-settings>=2.16.4",
+    "pyyaml>=6.0.4",
+    "uvicorn[standard]>=0.55.0",
+    "yfinance>=1.8.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.29,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["live: calls real external APIs (needs ANTHROPIC_API_KEY); skipped unless RUN_LIVE_TESTS=1"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
