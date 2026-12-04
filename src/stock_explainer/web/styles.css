@@ -501,3 +501,5 @@ button.small { padding: 0.25rem 0.6rem; font-size: 0.82rem; }
 }
 .cost-cell span:last-child { position: relative; z-index: 1; }
 @media (max-width: 760px) { .usage-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.usage-table { table-layout: fixed; }
+.usage-table th:first-child { width: 34%; }

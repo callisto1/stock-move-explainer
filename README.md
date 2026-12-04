@@ -33,6 +33,8 @@ Then open <http://127.0.0.1:8000/>. Three panels:
   moved, the main driver and the summary. Click a move to see its ranked sources (linked
   articles, market data, specialist views), why each one matters, and what the
   investigation cost. Moves being investigated show a spinner and fill in as they finish.
+* **Usage** (top bar): what this app has spent on model calls, with input, cached and output
+  tokens broken down by model, activity, ticker and day, plus your OpenRouter balance.
 * **Chat** about the stored findings, with sources under each answer. Chats are saved:
   **History** lists them, reopening one redraws its answers and sources from the database
   (no model call), and a reload brings back the chat and ticker you had open.
@@ -189,6 +191,17 @@ model that investigates moves.
 * `GET /chat/sessions/{id}`: a chat's messages; each answer keeps the citations, model and
   cost it had when it was given. Reads the database only.
 * `DELETE /chat/sessions/{id}`: deletes a chat (`204`).
+
+### `GET /usage`
+
+Every model call is written to a ledger (time, activity, ticker, provider, model, input /
+cached / output tokens, and the dollar cost OpenRouter reports), including calls made by
+failed investigations and specialists. This endpoint returns the totals, breakdowns by
+activity (`investigation`, `chat`), model, ticker and day, and the OpenRouter account's
+balance (`total_credits_usd`, `total_usage_usd`, `remaining_usd`, cached for a minute;
+`account_error` explains a failed lookup). The balance is account-wide and OpenRouter
+updates it about 30 seconds after a call; the ledger is this app's own record. On a live
+check the two agreed to within $0.000001.
 
 ### Errors
 

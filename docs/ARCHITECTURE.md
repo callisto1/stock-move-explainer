@@ -241,6 +241,17 @@ erDiagram
     evidence_items ||--o{ movement_evidence : "cited in"
     chat_sessions ||--o{ chat_messages : "contains"
     movements ||--o| movement_search : "indexed as"
+    model_calls {
+        INTEGER id PK
+        TEXT at
+        TEXT kind
+        TEXT ticker
+        TEXT model
+        INTEGER input_tokens
+        INTEGER cached_input_tokens
+        INTEGER output_tokens
+        REAL cost_usd
+    }
 ```
 
 * `movements` is unique per `(ticker, date)`. Its `status` moves through
@@ -251,6 +262,10 @@ erDiagram
   stored once. The ranking belongs to the link (`movement_evidence`), not to the article.
 * `price_coverage` is one contiguous range per ticker, ending yesterday at the latest, so
   today's bar is always fetched again.
+* `model_calls` is the ledger behind `GET /usage`: one row per model call with its activity
+  (`investigation` or `chat`), ticker, provider, model, tokens and reported cost. Calls are
+  collected by a per-thread `UsageMeter` around each investigation and chat answer and
+  written whether the work succeeds or fails.
 * `movement_search` is an FTS5 full-text index over each explained move's summary and
   evidence, rebuilt for a move whenever it is (re-)explained and backfilled when an older
   database is opened. Chat uses it for questions that name no ticker.
