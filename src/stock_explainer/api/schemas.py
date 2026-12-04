@@ -69,6 +69,7 @@ class MovementOut(BaseModel):
     status: MovementStatus
     explanation: ExplanationOut | None
     error: str | None
+    failed_attempts: int
 
     @classmethod
     def from_domain(
@@ -97,6 +98,7 @@ class MovementOut(BaseModel):
             status=movement.status,
             explanation=explanation,
             error=movement.error,
+            failed_attempts=movement.failed_attempts,
         )
 
 
@@ -142,14 +144,23 @@ def report_out(
     min_relevance: float,
     include_prices: bool,
 ) -> TickerReportOut:
-    movements = [
-        m
-        for m in report.movements
-        if (direction == "all" or m.direction.value == direction)
-        and (
-            driver is None or (m.explanation is not None and m.explanation.primary_driver is driver)
-        )
-    ]
+    """Applies the filters. Move filters (direction, driver) select moves; evidence filters
+    (category, min_relevance) trim each move's evidence and drop moves left with none, so
+    `counts` always describe the moves returned."""
+    evidence_filtered = category is not None or min_relevance > 0
+    movements: list[MovementOut] = []
+    for movement in report.movements:
+        if direction != "all" and movement.direction.value != direction:
+            continue
+        if driver is not None and (
+            movement.explanation is None or movement.explanation.primary_driver is not driver
+        ):
+            continue
+        out = MovementOut.from_domain(movement, category, min_relevance)
+        if evidence_filtered and (out.explanation is None or not out.explanation.evidence):
+            continue
+        movements.append(out)
+
     return TickerReportOut(
         ticker=report.company.ticker,
         company_name=report.company.name,
@@ -177,7 +188,7 @@ def report_out(
         ]
         if include_prices
         else [],
-        movements=[MovementOut.from_domain(m, category, min_relevance) for m in movements],
+        movements=movements,
     )
 
 

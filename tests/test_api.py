@@ -110,6 +110,7 @@ def test_report_has_the_documented_shape(client):
     }
     first = body["movements"][0]
     assert set(first) == {
+        "failed_attempts",
         "date",
         "pct_change",
         "direction",
@@ -160,6 +161,23 @@ def test_category_and_relevance_filters_apply_to_evidence(client):
 
     evidence = body["movements"][0]["explanation"]["evidence"]
     assert [(e["rank"], e["category"]) for e in evidence] == [(2, "macro")]
+
+
+def test_evidence_filters_drop_moves_without_matching_evidence_and_update_counts(client):
+    client.get("/tickers/NVDA", params={"start": "2026-03-02"})  # explain everything
+
+    body = client.get(
+        "/tickers/NVDA", params={"start": "2026-03-02", "category": "macro", "min_relevance": 0.6}
+    ).json()
+
+    assert body["movements"] == []
+    assert body["counts"]["movements"] == 0
+
+
+def test_movements_report_failed_attempts(client):
+    body = client.get("/tickers/NVDA", params={"start": "2026-03-02"}).json()
+
+    assert body["movements"][0]["failed_attempts"] == 0
 
 
 def test_driver_filter_applies_to_moves(client):
