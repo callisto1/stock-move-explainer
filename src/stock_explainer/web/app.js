@@ -224,6 +224,7 @@ async function loadMoves() {
 
 function showMoves(report, error) {
   state.report = report;
+  updateSuggestions();
   $("moves-empty").hidden = Boolean(report);
   $("moves-view").hidden = !report;
   if (error) $("moves-empty").innerHTML = `<p class="error">${escapeHtml(error)}</p>`;
@@ -417,6 +418,7 @@ function setFocus(ticker) {
   document.querySelectorAll(".ticker-card").forEach((card) => {
     card.classList.toggle("focused", card.dataset.ticker === ticker);
   });
+  updateSuggestions();
 }
 
 function addMessage(role, html) {
@@ -585,10 +587,35 @@ async function deleteChat(sessionId) {
   loadHistory();
 }
 
+// An example question about the focused ticker: its largest stored move, or a generic one.
+function exampleQuestion() {
+  const report = state.report;
+  if (report && report.ticker === state.focusTicker && report.movements.length) {
+    const biggest = report.movements.reduce((a, b) =>
+      Math.abs(b.pct_change) > Math.abs(a.pct_change) ? b : a,
+    );
+    const day = new Date(`${biggest.date}T12:00:00`).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+    });
+    const verb = biggest.direction === "up" ? "jump" : "drop";
+    return `Why did ${report.ticker} ${verb} on ${day}?`;
+  }
+  if (state.focusTicker) return `Why has ${state.focusTicker} moved recently?`;
+  return "What were the biggest moves recently?";
+}
+
+function updateSuggestions() {
+  const example = exampleQuestion();
+  $("chat-input").placeholder = example;
+  const intro = document.querySelector(".message.intro em");
+  if (intro) intro.textContent = `“${example}”`;
+}
+
 function showWelcome() {
   addMessage(
     "assistant intro",
-    "<p>Ask things like <em>“Why did NVDA drop on Nov 20?”</em> or " +
+    `<p>Ask things like <em>“${escapeHtml(exampleQuestion())}”</em> or ` +
       "<em>“Which moves were driven by macro news?”</em>. Answers use only what is already " +
       "stored, so fetch a ticker first to add it.</p>",
   );
