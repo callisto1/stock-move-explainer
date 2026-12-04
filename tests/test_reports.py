@@ -194,3 +194,60 @@ def test_todays_move_is_recorded_but_not_explained_while_the_session_may_be_open
     assert movement.date == date(2026, 3, 12)
     assert movement.status is MovementStatus.PENDING
     assert explainer.contexts == []
+
+
+# --- retry budget and in-flight guard ------------------------------------------------
+
+
+def test_failed_moves_are_retried_by_get_only_up_to_the_attempt_budget(tmp_path, provider):
+    failing = FakeExplainer(error=ExplanationError("no credits"))
+    service = make_service(tmp_path, provider, failing, max_explain_attempts=2)
+
+    for _ in range(4):
+        [movement] = service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4)).movements
+
+    assert len(failing.contexts) == 2
+    assert movement.status is MovementStatus.FAILED
+    assert movement.failed_attempts == 2
+
+
+def test_refresh_retries_a_move_that_used_up_its_budget_and_success_resets_it(tmp_path, provider):
+    explainer = FakeExplainer(error=ExplanationError("no credits"))
+    service = make_service(tmp_path, provider, explainer, max_explain_attempts=1)
+    service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4))
+    service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4))
+    assert len(explainer.contexts) == 1
+
+    explainer.error = None
+    [movement] = service.refresh("NVDA", date(2026, 3, 4), date(2026, 3, 4)).movements
+
+    assert movement.status is MovementStatus.EXPLAINED
+    assert movement.failed_attempts == 0
+
+
+def test_a_move_being_explained_by_another_request_is_not_explained_twice(tmp_path, provider):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    class SlowExplainer(FakeExplainer):
+        def explain(self, context):
+            started.set()
+            release.wait(timeout=5)
+            return super().explain(context)
+
+    explainer = SlowExplainer()
+    service = make_service(tmp_path, provider, explainer)
+    window = (date(2026, 3, 4), date(2026, 3, 4))
+    first = threading.Thread(target=service.build_report, args=("NVDA", *window))
+    first.start()
+    started.wait(timeout=5)
+
+    [movement] = service.build_report("NVDA", *window).movements  # concurrent request
+    release.set()
+    first.join(timeout=5)
+
+    assert len(explainer.contexts) == 1
+    assert movement.status is MovementStatus.PENDING
+    [movement] = service.build_report("NVDA", *window).movements
+    assert movement.status is MovementStatus.EXPLAINED

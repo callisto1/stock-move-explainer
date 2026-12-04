@@ -1,8 +1,10 @@
 """Builds a ticker report: prices, detected moves, and explanations (cached or new)."""
 
 import logging
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
 from typing import Protocol
@@ -52,14 +54,18 @@ class ReportService:
         self._prices = prices
         self._explainer = explainer
         self._today = today
+        # Moves currently being explained by some request in this process.
+        self._in_flight: set[int] = set()
+        self._in_flight_lock = threading.Lock()
 
     def build_report(self, ticker: str, start: date, end: date) -> TickerReport:
-        """Report for the window, explaining moves that have no explanation yet (or whose
-        last attempt failed), up to the configured per-request limit."""
+        """Report for the window, explaining moves that have no explanation yet, or whose
+        earlier attempts failed fewer than `max_explain_attempts` times, up to the configured
+        per-request limit."""
         return self._build(ticker, start, end, force=False)
 
     def refresh(self, ticker: str, start: date, end: date) -> TickerReport:
-        """Like build_report, but re-explains moves that already have an explanation."""
+        """Like build_report, but re-explains every move in the window, whatever its status."""
         return self._build(ticker, start, end, force=True)
 
     def _build(self, ticker: str, start: date, end: date, force: bool) -> TickerReport:
@@ -72,13 +78,10 @@ class ReportService:
         # Today's move stays pending: the session may still be open, so the size of the
         # move (and the news behind it) can still change.
         today = self._today()
-        to_explain = [
-            m
-            for m in movements
-            if m.date < today and (force or m.status is not MovementStatus.EXPLAINED)
-        ]
+        to_explain = [m for m in movements if m.date < today and (force or self._needs_work(m))]
         to_explain.sort(key=lambda m: abs(m.pct_change), reverse=True)
-        self._explain(company, bars, to_explain[: self._settings.max_moves_explained])
+        with self._claim(to_explain[: self._settings.max_moves_explained]) as claimed:
+            self._explain(company, bars, claimed)
 
         return TickerReport(
             company=company,
@@ -88,6 +91,27 @@ class ReportService:
             prices=[b for b in bars if b.date >= start],
             movements=self._repository.list_movements(ticker, start, end, threshold),
         )
+
+    def _needs_work(self, movement: Movement) -> bool:
+        if movement.status is MovementStatus.PENDING:
+            return True
+        return (
+            movement.status is MovementStatus.FAILED
+            and movement.failed_attempts < self._settings.max_explain_attempts
+        )
+
+    @contextmanager
+    def _claim(self, movements: list[Movement]) -> Iterator[list[Movement]]:
+        """Reserves moves for this request. Moves another request is already explaining
+        are skipped (they show as pending here), so no move is paid for twice."""
+        with self._in_flight_lock:
+            claimed = [m for m in movements if m.id not in self._in_flight]
+            self._in_flight.update(m.id for m in claimed)
+        try:
+            yield claimed
+        finally:
+            with self._in_flight_lock:
+                self._in_flight.difference_update(m.id for m in claimed)
 
     def _record_moves(
         self,
