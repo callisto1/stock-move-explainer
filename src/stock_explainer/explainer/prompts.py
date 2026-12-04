@@ -5,6 +5,8 @@ import json
 from stock_explainer.domain import EvidenceItem, MoveContext
 from stock_explainer.llm import ToolSpec
 
+SPECIALIST_TOOL_PREFIX = "consult_"
+
 # Kept free of per-request data so it stays identical across calls (prompt-cache friendly).
 SYSTEM_PROMPT = """\
 You are an equity analyst explaining why a stock made a large one-day move.
@@ -95,4 +97,11 @@ def move_brief(
         )
     available = ", ".join(tool_names) if tool_names else "none"
     lines.append(f"\nResearch tools available: {available}.")
+    specialists = [name for name in tool_names if name.startswith(SPECIALIST_TOOL_PREFIX)]
+    if specialists:
+        lines.append(
+            "Specialist models cover this company: after your own searches, ask each of "
+            f"them ({', '.join(specialists)}) one specific question about this move, and weigh "
+            "their view against what the sources say."
+        )
     return "\n".join(lines)

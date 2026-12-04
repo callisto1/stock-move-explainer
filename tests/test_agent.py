@@ -219,3 +219,28 @@ def test_refusal_is_an_error():
 
     with pytest.raises(ExplanationError, match="declined"):
         agent(provider, []).explain(CONTEXT)
+
+
+def test_brief_asks_the_agent_to_consult_available_specialists():
+    class FakeSpecialist(SignalSource):
+        name = "specialist:semis"
+
+        def tools(self, context):
+            spec = ToolSpec("consult_semis", "Semis view.", {"type": "object", "properties": {}})
+            return [AgentTool(spec=spec, handler=lambda _: [])]
+
+    provider = FakeProvider([submit()])
+
+    agent(provider, [FakeSpecialist()]).explain(CONTEXT)
+
+    [(_, brief)] = provider.conversations[0].messages[:1]
+    assert "consult_semis" in brief and "specialist" in brief.lower()
+
+
+def test_brief_does_not_mention_specialists_when_there_are_none():
+    provider = FakeProvider([submit()])
+
+    agent(provider, [FakeNewsSource()]).explain(CONTEXT)
+
+    [(_, brief)] = provider.conversations[0].messages[:1]
+    assert "specialist" not in brief.lower()
