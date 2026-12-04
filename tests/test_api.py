@@ -112,6 +112,8 @@ def test_report_has_the_documented_shape(client):
     assert set(first) == {
         "failed_attempts",
         "total_cost_usd",
+        "investigating",
+        "pending_reason",
         "date",
         "pct_change",
         "direction",
@@ -429,3 +431,59 @@ def test_chat_response_reports_model_and_usage(client, model):
         "cached_input_tokens": 1500,
         "cost_usd": 0.004,
     }
+
+
+# --- read-only moves view, background investigation, status reasons --------------------
+
+
+def test_moves_endpoint_reads_stored_data_without_investigating(client, explainer):
+    client.get("/tickers/NVDA", params={"start": "2026-03-02"})
+    explainer.contexts.clear()
+
+    body = client.get("/tickers/NVDA/moves").json()
+
+    assert explainer.contexts == []
+    assert [m["date"] for m in body["movements"]] == ["2026-03-04", "2026-03-10", "2026-03-12"]
+    assert body["movements"][0]["explanation"]["evidence"][0]["rank"] == 1
+    assert body["prices"] == []
+
+
+def test_moves_endpoint_for_a_ticker_never_fetched_is_404(client):
+    resp = client.get("/tickers/NVDA/moves")
+
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "ticker_not_found"
+
+
+def test_investigate_returns_at_once_and_moves_fill_in(client, explainer):
+    resp = client.post("/tickers/NVDA/investigate", params={"start": "2026-03-02"})
+
+    assert resp.status_code == 202
+    assert resp.json()["counts"]["movements"] == 3
+    client.app.state.services.reports.wait_until_idle(timeout=5)
+    body = client.get("/tickers/NVDA/moves").json()
+    assert {m["status"] for m in body["movements"]} == {"explained"}
+    assert {m["investigating"] for m in body["movements"]} == {False}
+
+
+def test_pending_moves_say_why(client, tmp_path):
+    # One move over the per-request cap is "not_started"; a move dated today is "session_open".
+    services = client.app.state.services
+    services.settings.max_moves_explained = 0  # explain nothing on this request
+    client.get("/tickers/NVDA", params={"start": "2026-03-02"})
+
+    body = client.get("/tickers/NVDA/moves").json()
+
+    assert {m["pending_reason"] for m in body["movements"]} == {"not_started"}
+    assert all(m["status"] == "pending" for m in body["movements"])
+
+
+def test_todays_pending_move_says_the_session_may_be_open():
+    from stock_explainer.api.schemas import MovementOut
+    from stock_explainer.domain import Movement, MovementStatus
+
+    today = date(2026, 3, 13)
+    move = Movement(1, "NVDA", today, -3.0, None, None, 2.0, MovementStatus.PENDING)
+
+    assert MovementOut.from_domain(move, None, 0.0, today=today).pending_reason == "session_open"
+    assert MovementOut.from_domain(move, None, 0.0, investigating=True).pending_reason is None

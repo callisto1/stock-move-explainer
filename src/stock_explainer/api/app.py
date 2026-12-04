@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -112,7 +113,14 @@ def create_app(services: Services | None = None) -> FastAPI:
     settings = services.settings
     today = services.today
 
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        yield
+        # Queued background investigations are cancelled; running ones finish their call.
+        services.reports.close()
+
     app = FastAPI(
+        lifespan=lifespan,
         title="Stock Move Explainer",
         description="Explains large daily stock moves with ranked evidence from pluggable signals.",
         version="0.1.0",
@@ -189,6 +197,46 @@ def create_app(services: Services | None = None) -> FastAPI:
             tickers=[TickerSummaryOut.from_domain(s) for s in services.reports.list_tickers()]
         )
 
+    @app.get("/tickers/{ticker}/moves", response_model=TickerReportOut)
+    def get_stored_moves(
+        ticker: str,
+        direction: Annotated[Literal["up", "down", "all"], Query()] = "all",
+        driver: Annotated[PrimaryDriver | None, Query()] = None,
+        category: Annotated[Category | None, Query()] = None,
+        min_relevance: Annotated[float, Query(ge=0, le=1)] = 0.0,
+    ) -> TickerReportOut:
+        """Every stored move for a ticker with its explanation, from the database only.
+        Never fetches prices or starts an investigation, so it is safe to poll."""
+        symbol = parse_ticker(ticker)
+        try:
+            report = services.reports.stored_report(symbol)
+        except TickerNotFoundError as error:
+            raise ApiError(404, "ticker_not_found", f"{symbol} has not been fetched yet") from error
+        return report_out(report, direction, driver, category, min_relevance, include_prices=False)
+
+    @app.post("/tickers/{ticker}/investigate", response_model=TickerReportOut, status_code=202)
+    def investigate_ticker(
+        ticker: str,
+        lookback_days: Annotated[int | None, Query(gt=0)] = None,
+        start: date | None = None,
+        end: date | None = None,
+        force: Annotated[
+            bool, Query(description="Also redo explained moves and exhausted failures.")
+        ] = False,
+    ) -> TickerReportOut:
+        """Fetches prices and records the window's moves now, then investigates moves that
+        need it in the background (largest first, at most MAX_MOVES_EXPLAINED). Returns at
+        once; poll GET /tickers/{ticker}/moves to watch them fill in."""
+        symbol = parse_ticker(ticker)
+        window_start, window_end = resolve_window(lookback_days, start, end)
+        report = run_report(
+            lambda t, s, e: services.reports.start_investigation(t, s, e, force=force),
+            symbol,
+            window_start,
+            window_end,
+        )
+        return report_out(report, "all", None, None, 0.0, include_prices=False)
+
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
@@ -264,4 +312,5 @@ def create_app(services: Services | None = None) -> FastAPI:
             usage=UsageOut.from_domain(answer.usage),
         )
 
+    app.state.services = services
     return app

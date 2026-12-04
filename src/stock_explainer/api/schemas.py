@@ -92,10 +92,20 @@ class MovementOut(BaseModel):
     error: str | None
     failed_attempts: int
     total_cost_usd: float = Field(description="All attempts, failed ones and refreshes included.")
+    investigating: bool = Field(description="An investigation of this move is running now.")
+    pending_reason: Literal["not_started", "session_open"] | None = Field(
+        description="Why a pending move has no explanation: not investigated yet "
+        "(over the per-request cap), or today's move while the session may be open."
+    )
 
     @classmethod
     def from_domain(
-        cls, movement: Movement, category: Category | None, min_relevance: float
+        cls,
+        movement: Movement,
+        category: Category | None,
+        min_relevance: float,
+        investigating: bool = False,
+        today: date | None = None,
     ) -> "MovementOut":
         explanation = None
         if movement.explanation is not None:
@@ -123,6 +133,8 @@ class MovementOut(BaseModel):
             error=movement.error,
             failed_attempts=movement.failed_attempts,
             total_cost_usd=round(movement.total_cost_usd, 6),
+            investigating=investigating,
+            pending_reason=_pending_reason(movement, investigating, today),
         )
 
 
@@ -181,7 +193,13 @@ def report_out(
             movement.explanation is None or movement.explanation.primary_driver is not driver
         ):
             continue
-        out = MovementOut.from_domain(movement, category, min_relevance)
+        out = MovementOut.from_domain(
+            movement,
+            category,
+            min_relevance,
+            investigating=movement.id in report.investigating,
+            today=report.today,
+        )
         if evidence_filtered and (out.explanation is None or not out.explanation.evidence):
             continue
         movements.append(out)
@@ -289,6 +307,16 @@ class ErrorBody(BaseModel):
 
 class ErrorResponse(BaseModel):
     error: ErrorBody
+
+
+def _pending_reason(
+    movement: Movement, investigating: bool, today: date | None
+) -> Literal["not_started", "session_open"] | None:
+    if movement.status is not MovementStatus.PENDING or investigating:
+        return None
+    if today is not None and movement.date >= today:
+        return "session_open"
+    return "not_started"
 
 
 def _round(value: float | None) -> float | None:

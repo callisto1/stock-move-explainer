@@ -293,3 +293,93 @@ def test_total_cost_includes_failed_attempts_and_refreshes(tmp_path, provider):
 
     assert movement.explanation.usage.cost_usd == pytest.approx(0.02)
     assert movement.total_cost_usd == pytest.approx(0.06)
+
+
+# --- read-only view and background investigation --------------------------------------
+
+
+def test_stored_report_reads_the_database_only(tmp_path, provider):
+    explainer = FakeExplainer()
+    service = make_service(tmp_path, provider, explainer, max_moves_explained=2)
+    service.build_report("NVDA", date(2026, 3, 2), date(2026, 3, 13))
+    provider.calls.clear()
+    explainer.contexts.clear()
+
+    report = service.stored_report("NVDA")
+
+    assert provider.calls == [] and explainer.contexts == []
+    assert [m.date.day for m in report.movements] == [4, 10, 12]
+    assert report.prices == [] and report.start <= date(2026, 3, 4)
+    assert report.investigating == frozenset()
+
+
+def test_stored_report_for_an_unknown_ticker_is_not_found(tmp_path, provider):
+    from stock_explainer.prices import TickerNotFoundError
+
+    with pytest.raises(TickerNotFoundError):
+        make_service(tmp_path, provider, FakeExplainer()).stored_report("NVDA")
+
+
+def test_investigation_runs_in_the_background_and_reports_progress(tmp_path, provider):
+    import threading
+
+    release = threading.Event()
+
+    class GatedExplainer(FakeExplainer):
+        def explain(self, context):
+            release.wait(timeout=5)
+            return super().explain(context)
+
+    explainer = GatedExplainer()
+    service = make_service(tmp_path, provider, explainer)
+
+    started = service.start_investigation("NVDA", date(2026, 3, 2), date(2026, 3, 13))
+
+    assert {m.status for m in started.movements} == {MovementStatus.PENDING}
+    assert started.investigating == {m.id for m in started.movements}
+    assert service.stored_report("NVDA").investigating == started.investigating
+
+    release.set()
+    assert service.wait_until_idle(timeout=5)
+    done = service.stored_report("NVDA")
+    assert {m.status for m in done.movements} == {MovementStatus.EXPLAINED}
+    assert done.investigating == frozenset()
+    service.close()
+
+
+def test_a_second_request_does_not_queue_moves_already_being_investigated(tmp_path, provider):
+    import threading
+
+    release = threading.Event()
+
+    class GatedExplainer(FakeExplainer):
+        def explain(self, context):
+            release.wait(timeout=5)
+            return super().explain(context)
+
+    explainer = GatedExplainer()
+    service = make_service(tmp_path, provider, explainer)
+    service.start_investigation("NVDA", date(2026, 3, 2), date(2026, 3, 13))
+
+    service.start_investigation("NVDA", date(2026, 3, 2), date(2026, 3, 13))
+    release.set()
+    service.wait_until_idle(timeout=5)
+
+    assert len(explainer.contexts) == 3
+    service.close()
+
+
+def test_forced_investigation_retries_a_move_that_used_up_its_budget(tmp_path, provider):
+    explainer = FakeExplainer(error=ExplanationError("no credits"))
+    service = make_service(tmp_path, provider, explainer, max_explain_attempts=1)
+    service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4))
+    explainer.error = None
+
+    service.start_investigation("NVDA", date(2026, 3, 4), date(2026, 3, 4))
+    service.wait_until_idle(timeout=5)
+    assert service.stored_report("NVDA").movements[0].status is MovementStatus.FAILED
+
+    service.start_investigation("NVDA", date(2026, 3, 4), date(2026, 3, 4), force=True)
+    service.wait_until_idle(timeout=5)
+    assert service.stored_report("NVDA").movements[0].status is MovementStatus.EXPLAINED
+    service.close()
