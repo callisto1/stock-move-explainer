@@ -30,6 +30,10 @@ class ExplainerAgent:
         self._max_turns = max_turns
         self._sources = sources
 
+    @property
+    def sources(self) -> list[SignalSource]:
+        return list(self._sources)
+
     def explain(self, context: MoveContext) -> Explanation:
         ledger = EvidenceLedger()
         consulted: list[str] = []

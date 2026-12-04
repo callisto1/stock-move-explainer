@@ -89,6 +89,14 @@ def build_services(settings: Settings) -> Services:
     reports = ReportService(settings, repository, prices, explainer)
     chat_provider = make_provider(settings.chat_provider, settings.resolved_chat_model)
     chat = ChatService(settings, chat_provider, repository, reports)
+    logger.info(
+        "Orchestrator: %s via %s. Chat: %s via %s. Signal sources: %s",
+        orchestrator.model,
+        orchestrator.name,
+        chat_provider.model,
+        chat_provider.name,
+        ", ".join(s.name for s in explainer.sources) or "none",
+    )
     return Services(settings=settings, reports=reports, chat=chat)
 
 

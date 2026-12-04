@@ -3,8 +3,10 @@
 
 const $ = (id) => document.getElementById(id);
 
+// The chat session lives in memory only: a reload starts a new conversation, so the
+// model never remembers messages the page no longer shows.
 const state = {
-  sessionId: sessionStorage.getItem("chatSessionId"),
+  sessionId: null,
   focusTicker: null,
   sending: false,
 };
@@ -205,7 +207,6 @@ async function sendMessage(event) {
       }),
     });
     state.sessionId = answer.session_id;
-    sessionStorage.setItem("chatSessionId", answer.session_id);
     pending.className = "message assistant";
     pending.innerHTML = renderMarkdown(answer.answer) + renderCitations(answer.citations);
     loadTickers(); // the chat may have analysed a new ticker
@@ -221,7 +222,6 @@ async function sendMessage(event) {
 
 function newChat() {
   state.sessionId = null;
-  sessionStorage.removeItem("chatSessionId");
   $("messages").innerHTML = "";
   showWelcome();
   $("chat-input").focus();

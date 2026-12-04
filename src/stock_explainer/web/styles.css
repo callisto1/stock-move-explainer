@@ -167,7 +167,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft
   border-bottom: 1px solid var(--border);
 }
 .hint { margin: 0.2rem 0 0; color: var(--muted); font-size: 0.85rem; }
-.chat-controls { display: flex; gap: 0.5rem; align-items: center; }
+.chat-controls { display: flex; gap: 0.5rem; align-items: center; flex-shrink: 0; }
+.chat-controls button { white-space: nowrap; }
 .chip {
   display: inline-flex;
   align-items: center;
