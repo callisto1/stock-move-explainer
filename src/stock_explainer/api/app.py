@@ -24,7 +24,12 @@ from stock_explainer.config import DEFAULT_MODELS, Settings
 from stock_explainer.domain import Category, PrimaryDriver
 from stock_explainer.explainer.agent import ExplainerAgent
 from stock_explainer.llm import ModelProvider, build_provider
-from stock_explainer.prices import PriceService, TickerNotFoundError, YFinancePriceProvider
+from stock_explainer.prices import (
+    PriceService,
+    TickerNotFoundError,
+    YFinancePriceProvider,
+    market_today,
+)
 from stock_explainer.reports import ReportService
 from stock_explainer.signals.registry import build_signal_sources
 from stock_explainer.storage import Repository
@@ -38,7 +43,7 @@ class Services:
     settings: Settings
     reports: ReportService
     chat: ChatService
-    today: Callable[[], date] = date.today
+    today: Callable[[], date] = market_today
 
 
 class ApiError(Exception):

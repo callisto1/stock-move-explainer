@@ -18,7 +18,7 @@ from stock_explainer.domain import (
     PriceBar,
 )
 from stock_explainer.movements import detect_moves
-from stock_explainer.prices import MARKET_BENCHMARK, PriceService, sector_etf_for
+from stock_explainer.prices import MARKET_BENCHMARK, PriceService, market_today, sector_etf_for
 from stock_explainer.storage import Repository
 
 logger = logging.getLogger(__name__)
@@ -45,7 +45,7 @@ class ReportService:
         repository: Repository,
         prices: PriceService,
         explainer: MoveExplainer,
-        today: Callable[[], date] = date.today,
+        today: Callable[[], date] = market_today,
     ):
         self._settings = settings
         self._repository = repository

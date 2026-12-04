@@ -52,15 +52,18 @@ def test_second_request_inside_cached_window_does_not_refetch(service, provider)
     assert len(provider.calls) == calls
 
 
-def test_wider_request_fetches_only_missing_edges(service, provider):
+def test_wider_request_fetches_only_missing_edges_plus_a_small_overlap(service, provider):
     service.get_bars("NVDA", date(2026, 3, 9), date(2026, 3, 13))
     provider.calls.clear()
 
     bars = service.get_bars("NVDA", date(2026, 3, 2), date(2026, 3, 20))
 
-    assert all(
-        end < date(2026, 3, 9) or start > date(2026, 3, 13) for _, start, end in provider.calls
-    )
+    # Coverage was Mar 2 - Mar 13 (the window plus the previous-close lookback); each new
+    # segment overlaps it by a week so cached closes can be checked for a re-based history.
+    assert [(start, end) for _, start, end in provider.calls] == [
+        (date(2026, 2, 23), date(2026, 3, 9)),
+        (date(2026, 3, 6), date(2026, 3, 20)),
+    ]
     assert bars[-1].date == date(2026, 3, 20)
 
 
@@ -70,7 +73,10 @@ def test_today_is_always_refetched_because_the_session_may_be_open(service, prov
 
     service.get_bars("NVDA", date(2026, 3, 20), TODAY)
 
-    assert [(start, end) for _, start, end in provider.calls] == [(TODAY, TODAY)]
+    # Coverage ends yesterday, so only the overlap week and today are fetched again.
+    assert [(start, end) for _, start, end in provider.calls] == [
+        (TODAY - timedelta(days=8), TODAY)
+    ]
 
 
 def test_unknown_ticker_raises(service):
