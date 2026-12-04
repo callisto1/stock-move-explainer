@@ -532,3 +532,5 @@ body.resizing { cursor: col-resize; user-select: none; }
   .move-headline { grid-row: 3; }
   .moves-head { flex-wrap: wrap; }
 }
+.moves-controls { display: flex; gap: 0.5rem; align-items: center; flex-shrink: 0; }
+.moves-controls select { padding: 0.28rem 0.5rem; font-size: 0.85rem; }

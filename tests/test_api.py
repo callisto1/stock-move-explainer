@@ -113,7 +113,7 @@ def test_report_has_the_documented_shape(client):
         "pending": 0,
         "failed": 0,
     }
-    first = body["movements"][0]
+    first = next(m for m in body["movements"] if m["date"] == "2026-03-04")
     assert set(first) == {
         "failed_attempts",
         "total_cost_usd",
@@ -152,7 +152,7 @@ def test_lookback_days_sets_the_window(client):
     body = client.get("/tickers/NVDA", params={"lookback_days": 3}).json()
 
     assert body["window"] == {"start": "2026-03-10", "end": "2026-03-13"}
-    assert [m["date"] for m in body["movements"]] == ["2026-03-10", "2026-03-12"]
+    assert [m["date"] for m in body["movements"]] == ["2026-03-12", "2026-03-10"]
 
 
 def test_direction_filter(client):
@@ -223,6 +223,8 @@ def test_invalid_ticker_is_400(client):
         {"lookback_days": 5000},
         {"lookback_days": 0},
         {"direction": "sideways"},
+        {"direction": "all"},
+        {"sort": "size"},
         {"min_relevance": 2},
         {"start": "yesterday"},
     ],
@@ -454,7 +456,7 @@ def test_moves_endpoint_reads_stored_data_without_investigating(client, explaine
     body = client.get("/tickers/NVDA/moves").json()
 
     assert explainer.contexts == []
-    assert [m["date"] for m in body["movements"]] == ["2026-03-04", "2026-03-10", "2026-03-12"]
+    assert [m["date"] for m in body["movements"]] == ["2026-03-12", "2026-03-10", "2026-03-04"]
     assert body["movements"][0]["explanation"]["evidence"][0]["rank"] == 1
     assert body["prices"] == []
 
@@ -584,3 +586,24 @@ def test_usage_report_before_any_call(client):
 
     assert body["totals"]["calls"] == 0 and body["by_model"] == []
     assert body["recorded_since"] is None
+
+
+# --- ordering and direction ------------------------------------------------------------
+
+
+def test_moves_are_newest_first_by_default_and_oldest_first_on_request(client):
+    newest = client.get("/tickers/NVDA", params={"start": "2026-03-02"}).json()
+    oldest = client.get("/tickers/NVDA", params={"start": "2026-03-02", "sort": "date_asc"}).json()
+    stored = client.get("/tickers/NVDA/moves", params={"sort": "date_asc"}).json()
+
+    assert [m["date"] for m in newest["movements"]] == ["2026-03-12", "2026-03-10", "2026-03-04"]
+    assert [m["date"] for m in oldest["movements"]] == ["2026-03-04", "2026-03-10", "2026-03-12"]
+    assert [m["date"] for m in stored["movements"]] == ["2026-03-04", "2026-03-10", "2026-03-12"]
+
+
+def test_leaving_out_direction_returns_rises_and_falls(client):
+    body = client.get("/tickers/NVDA", params={"start": "2026-03-02"}).json()
+
+    assert {m["direction"] for m in body["movements"]} == {"up", "down"}
+    up = client.get("/tickers/NVDA", params={"start": "2026-03-02", "direction": "up"}).json()
+    assert {m["direction"] for m in up["movements"]} == {"up"}

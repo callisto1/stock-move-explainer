@@ -12,7 +12,8 @@ const FOCUS_KEY = "stock-move-explainer.ticker";
 const state = {
   sessionId: localStorage.getItem(SESSION_KEY),
   focusTicker: null,
-  direction: "all",
+  direction: "both", // "both", "up" (gains) or "down" (drops)
+  sort: "date_desc", // "date_desc" (newest first) or "date_asc"
   report: null,
   expanded: new Set(), // move dates whose sources are open
   pollTimer: null,
@@ -241,8 +242,10 @@ function showMoves(report, error) {
 function renderMoves() {
   const report = state.report;
   const moves = [...report.movements]
-    .filter((m) => state.direction === "all" || m.direction === state.direction)
-    .sort((a, b) => b.date.localeCompare(a.date));
+    .filter((m) => state.direction === "both" || m.direction === state.direction)
+    .sort((a, b) =>
+      state.sort === "date_asc" ? a.date.localeCompare(b.date) : b.date.localeCompare(a.date),
+    );
   const all = report.movements;
   const counts = {
     running: all.filter((m) => m.investigating).length,
@@ -279,7 +282,7 @@ function renderMoves() {
 
   $("moves-list").innerHTML = moves.length
     ? moves.map(renderMove).join("")
-    : `<li class="empty">No ${state.direction === "all" ? "" : state.direction + " "}moves stored.</li>`;
+    : `<li class="empty">No ${{ both: "moves", up: "gains", down: "drops" }[state.direction]} stored.</li>`;
 }
 
 function renderMove(m) {
@@ -825,6 +828,10 @@ document.querySelector(".segmented").addEventListener("click", (event) => {
   if (!button) return;
   state.direction = button.dataset.direction;
   document.querySelectorAll(".seg").forEach((b) => b.classList.toggle("active", b === button));
+  if (state.report) renderMoves();
+});
+$("moves-sort").addEventListener("change", (event) => {
+  state.sort = event.target.value;
   if (state.report) renderMoves();
 });
 $("chat-input").addEventListener("keydown", (event) => {

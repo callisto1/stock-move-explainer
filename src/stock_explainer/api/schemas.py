@@ -177,19 +177,21 @@ class TickerReportOut(BaseModel):
 
 def report_out(
     report: TickerReport,
-    direction: Literal["up", "down", "all"],
+    direction: Direction | None,
     driver: PrimaryDriver | None,
     category: Category | None,
     min_relevance: float,
     include_prices: bool,
+    sort: Literal["date_desc", "date_asc"] = "date_desc",
 ) -> TickerReportOut:
     """Applies the filters. Move filters (direction, driver) select moves; evidence filters
     (category, min_relevance) trim each move's evidence and drop moves left with none, so
     `counts` always describe the moves returned."""
     evidence_filtered = category is not None or min_relevance > 0
     movements: list[MovementOut] = []
-    for movement in report.movements:
-        if direction != "all" and movement.direction.value != direction:
+    ordered = sorted(report.movements, key=lambda m: m.date, reverse=sort == "date_desc")
+    for movement in ordered:
+        if direction is not None and movement.direction is not direction:
             continue
         if driver is not None and (
             movement.explanation is None or movement.explanation.primary_driver is not driver

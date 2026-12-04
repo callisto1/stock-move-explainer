@@ -33,7 +33,7 @@ from stock_explainer.api.schemas import (
 )
 from stock_explainer.chat import ChatError, ChatService, ChatSessionNotFoundError, split_focus
 from stock_explainer.config import DEFAULT_MODELS, Settings
-from stock_explainer.domain import Category, PrimaryDriver
+from stock_explainer.domain import Category, Direction, PrimaryDriver
 from stock_explainer.explainer.agent import ExplainerAgent
 from stock_explainer.llm import ModelProvider, build_provider
 from stock_explainer.llm.openrouter import OpenRouterAccount
@@ -213,7 +213,13 @@ def create_app(services: Services | None = None) -> FastAPI:
     @app.get("/tickers/{ticker}/moves", response_model=TickerReportOut)
     def get_stored_moves(
         ticker: str,
-        direction: Annotated[Literal["up", "down", "all"], Query()] = "all",
+        direction: Annotated[
+            Direction | None,
+            Query(description="Only rises (up) or only falls (down). Leave out for both."),
+        ] = None,
+        sort: Annotated[
+            Literal["date_desc", "date_asc"], Query(description="Newest or oldest move first.")
+        ] = "date_desc",
         driver: Annotated[PrimaryDriver | None, Query()] = None,
         category: Annotated[Category | None, Query()] = None,
         min_relevance: Annotated[float, Query(ge=0, le=1)] = 0.0,
@@ -225,7 +231,9 @@ def create_app(services: Services | None = None) -> FastAPI:
             report = services.reports.stored_report(symbol)
         except TickerNotFoundError as error:
             raise ApiError(404, "ticker_not_found", f"{symbol} has not been fetched yet") from error
-        return report_out(report, direction, driver, category, min_relevance, include_prices=False)
+        return report_out(
+            report, direction, driver, category, min_relevance, include_prices=False, sort=sort
+        )
 
     @app.post("/tickers/{ticker}/investigate", response_model=TickerReportOut, status_code=202)
     def investigate_ticker(
@@ -248,7 +256,7 @@ def create_app(services: Services | None = None) -> FastAPI:
             window_start,
             window_end,
         )
-        return report_out(report, "all", None, None, 0.0, include_prices=False)
+        return report_out(report, None, None, None, 0.0, include_prices=False)
 
     @app.get("/usage", response_model=UsageReportOut)
     def usage_report() -> UsageReportOut:
@@ -270,7 +278,13 @@ def create_app(services: Services | None = None) -> FastAPI:
             date | None, Query(description="Window start (instead of lookback).")
         ] = None,
         end: Annotated[date | None, Query(description="Window end. Default today.")] = None,
-        direction: Annotated[Literal["up", "down", "all"], Query()] = "all",
+        direction: Annotated[
+            Direction | None,
+            Query(description="Only rises (up) or only falls (down). Leave out for both."),
+        ] = None,
+        sort: Annotated[
+            Literal["date_desc", "date_asc"], Query(description="Newest or oldest move first.")
+        ] = "date_desc",
         driver: Annotated[
             PrimaryDriver | None, Query(description="Only moves with this primary driver.")
         ] = None,
@@ -285,7 +299,9 @@ def create_app(services: Services | None = None) -> FastAPI:
         symbol = parse_ticker(ticker)
         window_start, window_end = resolve_window(lookback_days, start, end)
         report = run_report(services.reports.build_report, symbol, window_start, window_end)
-        return report_out(report, direction, driver, category, min_relevance, include_prices)
+        return report_out(
+            report, direction, driver, category, min_relevance, include_prices, sort=sort
+        )
 
     @app.post("/tickers/{ticker}/refresh", response_model=TickerReportOut)
     def refresh_ticker_report(
@@ -298,7 +314,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         symbol = parse_ticker(ticker)
         window_start, window_end = resolve_window(lookback_days, start, end)
         report = run_report(services.reports.refresh, symbol, window_start, window_end)
-        return report_out(report, "all", None, None, 0.0, include_prices=False)
+        return report_out(report, None, None, None, 0.0, include_prices=False)
 
     @app.get("/chat/sessions", response_model=ChatSessionListOut)
     def list_chat_sessions() -> ChatSessionListOut:

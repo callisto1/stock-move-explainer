@@ -67,10 +67,16 @@
             <h2 id="moves-title"></h2>
             <p id="moves-subtitle" class="hint"></p>
           </div>
-          <div class="segmented" role="group" aria-label="Direction">
-            <button type="button" class="seg active" data-direction="all">All</button>
-            <button type="button" class="seg" data-direction="up">Up</button>
-            <button type="button" class="seg" data-direction="down">Down</button>
+          <div class="moves-controls">
+            <div class="segmented" role="group" aria-label="Show rises, falls or both">
+              <button type="button" class="seg active" data-direction="both">Both</button>
+              <button type="button" class="seg" data-direction="up">Gains</button>
+              <button type="button" class="seg" data-direction="down">Drops</button>
+            </div>
+            <select id="moves-sort" aria-label="Order of moves">
+              <option value="date_desc" selected>Newest first</option>
+              <option value="date_asc">Oldest first</option>
+            </select>
           </div>
         </div>
         <div id="moves-banner" class="banner" hidden></div>

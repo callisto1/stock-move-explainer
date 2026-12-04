@@ -58,8 +58,8 @@ curl -s "http://127.0.0.1:8000/tickers"
 # Prices, moves and explanations for the last 30 days
 curl -s "http://127.0.0.1:8000/tickers/NVDA?lookback_days=30"
 
-# An explicit window, down moves only, without the daily prices
-curl -s "http://127.0.0.1:8000/tickers/NVDA?start=2026-11-01&end=2026-11-30&direction=down&include_prices=false"
+# An explicit window, falls only, oldest first, without the daily prices
+curl -s "http://127.0.0.1:8000/tickers/NVDA?start=2026-11-01&end=2026-11-30&direction=down&sort=date_asc&include_prices=false"
 
 # Only moves driven by macro news, keeping macro evidence scoring at least 0.7
 curl -s "http://127.0.0.1:8000/tickers/NVDA?lookback_days=30&driver=macro&category=macro&min_relevance=0.7&include_prices=false"
@@ -99,7 +99,8 @@ explained during the request, largest first, at most `MAX_MOVES_EXPLAINED` per r
 |---|---|
 | `lookback_days` | Window length back from `end` (default 90) |
 | `start`, `end` | Explicit window, `YYYY-MM-DD`, instead of `lookback_days` |
-| `direction` | `up`, `down` or `all` |
+| `direction` | Only rises (`up`) or only falls (`down`); leave out for both |
+| `sort` | `date_desc` (newest first, default) or `date_asc` |
 | `driver` | Moves whose primary driver is `company`, `industry`, `macro` or `unclear` |
 | `category` | Evidence in this category; moves with none are left out |
 | `min_relevance` | Evidence scoring at least this (0–1); moves with none are left out |
@@ -152,7 +153,7 @@ fetched or explained. The UI's ticker list uses it.
 
 Every stored move for a ticker with its explanation, from the database only: it never
 fetches prices or starts an investigation, so it is safe to poll. Takes the same
-`direction`, `driver`, `category` and `min_relevance` filters. 404 if the ticker was never
+`direction`, `driver`, `category`, `min_relevance` and `sort` parameters. 404 if the ticker was never
 fetched.
 
 ### `POST /tickers/{ticker}/investigate`
