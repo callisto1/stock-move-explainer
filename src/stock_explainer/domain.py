@@ -130,6 +130,7 @@ class TickerSummary:
     failed: int
     last_explained_at: str | None
     total_cost_usd: float = 0.0
+    investigating: int = 0  # moves being investigated right now (a subset of pending/failed)
 
 
 @dataclass(frozen=True)

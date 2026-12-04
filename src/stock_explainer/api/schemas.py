@@ -241,6 +241,7 @@ class MoveCountsOut(BaseModel):
     explained: int
     pending: int
     failed: int
+    investigating: int = Field(description="Being investigated now (pending or failed ones).")
 
 
 class TickerSummaryOut(BaseModel):
@@ -266,6 +267,7 @@ class TickerSummaryOut(BaseModel):
                 explained=summary.explained,
                 pending=summary.pending,
                 failed=summary.failed,
+                investigating=summary.investigating,
             ),
             last_explained_at=summary.last_explained_at,
             total_cost_usd=round(summary.total_cost_usd, 6),

@@ -132,11 +132,16 @@ async function loadTickers() {
 function renderTicker(t) {
   const c = t.counts;
   const selected = t.ticker === state.focusTicker ? " focused" : "";
-  const notDone = c.pending;
+  // Moves being investigated are counted as pending (or failed, on a retry) by the API;
+  // show them separately so "not investigated" means exactly that.
+  const notStarted = Math.max(c.pending - c.investigating, 0);
   const chips = [
     `<span class="count">${c.movements} moves</span>`,
     c.explained ? `<span class="count ok">${c.explained} explained</span>` : "",
-    notDone ? `<span class="count pending">${notDone} not investigated</span>` : "",
+    c.investigating
+      ? `<span class="count running"><span class="spinner"></span>${c.investigating} investigating</span>`
+      : "",
+    notStarted ? `<span class="count pending">${notStarted} not investigated</span>` : "",
     c.failed ? `<span class="count failed">${c.failed} failed</span>` : "",
   ].join("");
   return `
@@ -148,8 +153,9 @@ function renderTicker(t) {
         </div>
         <div class="range">Prices ${formatDate(t.cached_from)} – ${formatDate(t.cached_to)}</div>
         <div class="counts">${chips}</div>
-        <div class="updated">Last explained ${formatTimestamp(t.last_explained_at)}
-          · ${formatCost(t.total_cost_usd)} spent</div>
+        <div class="updated">Last explained ${formatTimestamp(t.last_explained_at)}${
+          t.total_cost_usd > 0 ? ` · ${formatCost(t.total_cost_usd)} spent` : ""
+        }</div>
       </button>
     </li>`;
 }
@@ -242,9 +248,14 @@ function renderMoves() {
   };
 
   $("moves-title").textContent = `${report.ticker} · ${report.company_name}`;
+  // Moves explained before cost tracking existed have no recorded cost, so a zero total
+  // means "not recorded" rather than free; leave it out.
+  const spend = report.total_cost_usd > 0
+    ? ` · ${formatCost(report.total_cost_usd)} spent investigating`
+    : "";
   $("moves-subtitle").textContent =
-    `${all.length} days moved ${report.threshold_pct}% or more since ${formatDate(report.window.start)}` +
-    ` · ${formatCost(report.total_cost_usd)} spent investigating`;
+    `${all.length} days moved ${report.threshold_pct}% or more since ` +
+    `${formatDate(report.window.start)}${spend}`;
 
   const banner = $("moves-banner");
   if (counts.running) {
@@ -278,9 +289,11 @@ function renderMove(m) {
   ]
     .filter(Boolean)
     .join(" · ");
+  const badge = e
+    ? `<span class="driver ${e.primary_driver}" title="Main driver">${e.primary_driver}</span>`
+    : "";
   const headline = e
-    ? `<span class="driver ${e.primary_driver}">${e.primary_driver}</span>
-       <span class="summary-line">${escapeHtml(e.summary)}</span>`
+    ? `<span class="summary-line">${escapeHtml(e.summary)}</span>`
     : `<span class="state ${s.key}">${s.key === "running" ? '<span class="spinner"></span>' : ""}${escapeHtml(s.label)}</span>`;
 
   return `
@@ -289,6 +302,7 @@ function renderMove(m) {
         <span class="move-date">${formatDate(m.date, true)}</span>
         <span class="move-pct ${m.direction}">${formatPct(m.pct_change)}</span>
         <span class="move-context">${context}</span>
+        <span class="move-badge">${badge}</span>
         <span class="move-headline">${headline}</span>
       </button>
       ${open ? renderMoveDetail(m, s) : ""}

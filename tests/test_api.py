@@ -371,7 +371,13 @@ def test_list_tickers_shows_what_has_been_stored(client):
     [nvda] = client.get("/tickers").json()["tickers"]
 
     assert nvda["ticker"] == "NVDA" and nvda["company_name"] == "NVIDIA"
-    assert nvda["counts"] == {"movements": 3, "explained": 3, "pending": 0, "failed": 0}
+    assert nvda["counts"] == {
+        "movements": 3,
+        "explained": 3,
+        "pending": 0,
+        "failed": 0,
+        "investigating": 0,
+    }
     assert nvda["cached_from"] is not None and nvda["last_explained_at"] is not None
 
 

@@ -383,3 +383,26 @@ def test_forced_investigation_retries_a_move_that_used_up_its_budget(tmp_path, p
     service.wait_until_idle(timeout=5)
     assert service.stored_report("NVDA").movements[0].status is MovementStatus.EXPLAINED
     service.close()
+
+
+def test_ticker_list_counts_moves_being_investigated(tmp_path, provider):
+    import threading
+
+    release = threading.Event()
+
+    class GatedExplainer(FakeExplainer):
+        def explain(self, context):
+            release.wait(timeout=5)
+            return super().explain(context)
+
+    service = make_service(tmp_path, provider, GatedExplainer())
+    service.start_investigation("NVDA", date(2026, 3, 2), date(2026, 3, 13))
+
+    [summary] = service.list_tickers()
+    assert (summary.pending, summary.investigating) == (3, 3)
+
+    release.set()
+    service.wait_until_idle(timeout=5)
+    [summary] = service.list_tickers()
+    assert (summary.explained, summary.investigating) == (3, 0)
+    service.close()

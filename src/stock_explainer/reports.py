@@ -66,8 +66,8 @@ class ReportService:
         self._prices = prices
         self._explainer = explainer
         self._today = today
-        # Moves currently being explained by some request in this process.
-        self._in_flight: set[int] = set()
+        # Moves currently being explained by some request in this process: id -> ticker.
+        self._in_flight: dict[int, str] = {}
         self._in_flight_lock = threading.Lock()
         # Long-lived pool for investigations started with start_investigation().
         self._background = ThreadPoolExecutor(
@@ -76,8 +76,14 @@ class ReportService:
         self._pending_jobs: set[Future] = set()
 
     def list_tickers(self) -> list[TickerSummary]:
-        """Tickers already stored, with move counts at the current threshold."""
-        return self._repository.list_ticker_summaries(self._settings.move_threshold_pct)
+        """Tickers already stored, with move counts at the current threshold and how many
+        of their moves are being investigated right now."""
+        with self._in_flight_lock:
+            running = list(self._in_flight.values())
+        return [
+            replace(summary, investigating=running.count(summary.ticker))
+            for summary in self._repository.list_ticker_summaries(self._settings.move_threshold_pct)
+        ]
 
     def build_report(self, ticker: str, start: date, end: date) -> TickerReport:
         """Report for the window, explaining moves that have no explanation yet, or whose
@@ -181,7 +187,7 @@ class ReportService:
             self._explain_one(movement, context)
         finally:
             with self._in_flight_lock:
-                self._in_flight.discard(movement.id)
+                self._in_flight.pop(movement.id, None)
 
     def _forget_job(self, job: Future) -> None:
         with self._in_flight_lock:
@@ -189,12 +195,12 @@ class ReportService:
 
     def _in_flight_snapshot(self) -> frozenset[int]:
         with self._in_flight_lock:
-            return frozenset(self._in_flight)
+            return frozenset(self._in_flight)  # the ids
 
     def _try_claim(self, movements: list[Movement]) -> list[Movement]:
         with self._in_flight_lock:
             claimed = [m for m in movements if m.id not in self._in_flight]
-            self._in_flight.update(m.id for m in claimed)
+            self._in_flight.update({m.id: m.ticker for m in claimed})
         return claimed
 
     def _needs_work(self, movement: Movement) -> bool:
@@ -214,7 +220,8 @@ class ReportService:
             yield claimed
         finally:
             with self._in_flight_lock:
-                self._in_flight.difference_update(m.id for m in claimed)
+                for movement in claimed:
+                    self._in_flight.pop(movement.id, None)
 
     def _record_moves(
         self,
