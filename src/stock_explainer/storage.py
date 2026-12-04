@@ -20,6 +20,7 @@ from stock_explainer.domain import (
     PrimaryDriver,
     RankedEvidence,
     SourceType,
+    TickerSummary,
 )
 
 SCHEMA = """
@@ -146,6 +147,40 @@ class Repository:
                 "sector = excluded.sector, industry = excluded.industry",
                 (profile.ticker, profile.name, profile.sector, profile.industry),
             )
+
+    def list_ticker_summaries(self, min_abs_pct: float) -> list[TickerSummary]:
+        """Every ticker that has been requested (benchmarks like SPY have no company row),
+        most recently explained first. Moves below `min_abs_pct` are not counted."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT c.ticker, c.name, c.sector, pc.start_date, pc.end_date, "
+                "COUNT(m.id) AS movements, "
+                "COALESCE(SUM(m.status = 'explained'), 0) AS explained, "
+                "COALESCE(SUM(m.status = 'pending'), 0) AS pending, "
+                "COALESCE(SUM(m.status = 'failed'), 0) AS failed, "
+                "MAX(m.explained_at) AS last_explained_at "
+                "FROM companies c "
+                "LEFT JOIN price_coverage pc ON pc.ticker = c.ticker "
+                "LEFT JOIN movements m ON m.ticker = c.ticker AND ABS(m.pct_change) >= ? "
+                "GROUP BY c.ticker "
+                "ORDER BY last_explained_at IS NULL, last_explained_at DESC, c.ticker",
+                (min_abs_pct,),
+            ).fetchall()
+        return [
+            TickerSummary(
+                ticker=r["ticker"],
+                name=r["name"],
+                sector=r["sector"],
+                cached_from=date.fromisoformat(r["start_date"]) if r["start_date"] else None,
+                cached_to=date.fromisoformat(r["end_date"]) if r["end_date"] else None,
+                movements=r["movements"],
+                explained=r["explained"],
+                pending=r["pending"],
+                failed=r["failed"],
+                last_explained_at=r["last_explained_at"],
+            )
+            for r in rows
+        ]
 
     def get_company(self, ticker: str) -> CompanyProfile | None:
         with self._connect() as conn:

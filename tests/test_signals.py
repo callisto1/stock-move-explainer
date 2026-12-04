@@ -272,3 +272,20 @@ def test_registry_builds_specialists_with_the_factory(tmp_path):
 
     assert source.name == "specialist:semis_analyst"
     assert requested == [("anthropic", "claude-sonnet-5-5")]
+
+
+# --- chat model settings -------------------------------------------------------------
+
+
+def test_chat_defaults_to_an_openai_model_through_openrouter():
+    settings = Settings()
+
+    assert settings.chat_provider == "openrouter"
+    assert settings.resolved_chat_model.startswith("openai/")
+
+
+def test_chat_model_can_be_overridden():
+    settings = Settings(chat_provider="anthropic", chat_model=None)
+
+    assert settings.resolved_chat_model == "claude-opus-5-5"
+    assert Settings(chat_model="openai/gpt-6.2-astra").resolved_chat_model == "openai/gpt-6.2-astra"

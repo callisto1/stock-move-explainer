@@ -14,6 +14,7 @@ from stock_explainer.domain import (
     PrimaryDriver,
     RankedEvidence,
     SourceType,
+    TickerSummary,
 )
 from stock_explainer.reports import TickerReport
 
@@ -190,6 +191,44 @@ def report_out(
         else [],
         movements=movements,
     )
+
+
+class MoveCountsOut(BaseModel):
+    movements: int
+    explained: int
+    pending: int
+    failed: int
+
+
+class TickerSummaryOut(BaseModel):
+    ticker: str
+    company_name: str
+    sector: str | None
+    cached_from: date | None = Field(description="First day of cached prices.")
+    cached_to: date | None = Field(description="Last settled day of cached prices.")
+    counts: MoveCountsOut
+    last_explained_at: str | None
+
+    @classmethod
+    def from_domain(cls, summary: TickerSummary) -> "TickerSummaryOut":
+        return cls(
+            ticker=summary.ticker,
+            company_name=summary.name,
+            sector=summary.sector,
+            cached_from=summary.cached_from,
+            cached_to=summary.cached_to,
+            counts=MoveCountsOut(
+                movements=summary.movements,
+                explained=summary.explained,
+                pending=summary.pending,
+                failed=summary.failed,
+            ),
+            last_explained_at=summary.last_explained_at,
+        )
+
+
+class TickerListOut(BaseModel):
+    tickers: list[TickerSummaryOut]
 
 
 class ChatRequest(BaseModel):

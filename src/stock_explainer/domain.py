@@ -113,6 +113,22 @@ class Explanation:
 
 
 @dataclass(frozen=True)
+class TickerSummary:
+    """What is stored for one ticker: its cached price range and its moves by status."""
+
+    ticker: str
+    name: str
+    sector: str | None
+    cached_from: date | None
+    cached_to: date | None
+    movements: int
+    explained: int
+    pending: int
+    failed: int
+    last_explained_at: str | None
+
+
+@dataclass(frozen=True)
 class Movement:
     """A stored move, with its explanation if one has been produced."""
 

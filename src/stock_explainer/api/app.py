@@ -4,11 +4,13 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from stock_explainer.api.schemas import (
@@ -16,7 +18,9 @@ from stock_explainer.api.schemas import (
     ChatResponse,
     CitationOut,
     ErrorResponse,
+    TickerListOut,
     TickerReportOut,
+    TickerSummaryOut,
     report_out,
 )
 from stock_explainer.chat import ChatError, ChatService, ChatSessionNotFoundError
@@ -36,6 +40,8 @@ from stock_explainer.storage import Repository
 from stock_explainer.tickers import InvalidTickerError, normalize_ticker
 
 logger = logging.getLogger(__name__)
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
 @dataclass(frozen=True)
@@ -81,7 +87,8 @@ def build_services(settings: Settings) -> Services:
         sources=build_signal_sources(settings, make_provider),
     )
     reports = ReportService(settings, repository, prices, explainer)
-    chat = ChatService(settings, orchestrator, repository, reports)
+    chat_provider = make_provider(settings.chat_provider, settings.resolved_chat_model)
+    chat = ChatService(settings, chat_provider, repository, reports)
     return Services(settings=settings, reports=reports, chat=chat)
 
 
@@ -158,6 +165,20 @@ def create_app(services: Services | None = None) -> FastAPI:
             return build(ticker, start, end)
         except TickerNotFoundError as error:
             raise ApiError(404, "ticker_not_found", str(error)) from error
+
+    @app.get("/", include_in_schema=False)
+    def ui() -> FileResponse:
+        return FileResponse(WEB_DIR / "index.html")
+
+    app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+
+    @app.get("/tickers", response_model=TickerListOut)
+    def list_tickers() -> TickerListOut:
+        """Tickers already fetched and stored, with their cached price range and move counts.
+        Reads the database only; nothing is fetched or explained."""
+        return TickerListOut(
+            tickers=[TickerSummaryOut.from_domain(s) for s in services.reports.list_tickers()]
+        )
 
     @app.get("/health")
     def health() -> dict[str, str]:

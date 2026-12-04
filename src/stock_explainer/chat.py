@@ -147,6 +147,10 @@ class ChatService:
         self._reports = reports
         self._today = today
 
+    @property
+    def model_name(self) -> str:
+        return self._provider.model
+
     def ask(self, message: str, session_id: str | None, ticker: str | None) -> ChatAnswer:
         history: list[tuple[str, str]] = []
         if session_id is not None:

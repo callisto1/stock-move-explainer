@@ -18,6 +18,7 @@ from stock_explainer.domain import (
     Movement,
     MovementStatus,
     PriceBar,
+    TickerSummary,
 )
 from stock_explainer.movements import detect_moves
 from stock_explainer.prices import MARKET_BENCHMARK, PriceService, market_today, sector_etf_for
@@ -57,6 +58,10 @@ class ReportService:
         # Moves currently being explained by some request in this process.
         self._in_flight: set[int] = set()
         self._in_flight_lock = threading.Lock()
+
+    def list_tickers(self) -> list[TickerSummary]:
+        """Tickers already stored, with move counts at the current threshold."""
+        return self._repository.list_ticker_summaries(self._settings.move_threshold_pct)
 
     def build_report(self, ticker: str, start: date, end: date) -> TickerReport:
         """Report for the window, explaining moves that have no explanation yet, or whose

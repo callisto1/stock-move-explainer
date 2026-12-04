@@ -402,3 +402,43 @@ def test_failed_turn_adds_nothing_to_an_existing_session(client, model):
         ("assistant", "First."),
         ("user", "three"),
     ]
+
+
+# --- GET /tickers and the UI -------------------------------------------------------------
+
+
+def test_list_tickers_is_empty_before_any_request(client):
+    assert client.get("/tickers").json() == {"tickers": []}
+
+
+def test_list_tickers_shows_what_has_been_stored(client):
+    client.get("/tickers/NVDA", params={"start": "2026-03-02"})
+
+    [nvda] = client.get("/tickers").json()["tickers"]
+
+    assert nvda["ticker"] == "NVDA" and nvda["company_name"] == "NVIDIA"
+    assert nvda["counts"] == {"movements": 3, "explained": 3, "pending": 0, "failed": 0}
+    assert nvda["cached_from"] is not None and nvda["last_explained_at"] is not None
+
+
+def test_ui_page_is_served_at_the_root(client):
+    resp = client.get("/")
+
+    assert resp.status_code == 200
+    assert "text/html" in resp.headers["content-type"]
+    assert "Stock Move Explainer" in resp.text
+    assert client.get("/static/app.js").status_code == 200
+
+
+def test_build_services_gives_chat_its_own_provider_and_model(tmp_path):
+    from stock_explainer.api.app import build_services
+
+    services = build_services(
+        Settings(
+            openrouter_api_key="k",
+            database_path=tmp_path / "s.db",
+            specialists_file=tmp_path / "none.yaml",
+        )
+    )
+
+    assert services.chat.model_name == "openai/gpt-6.2-sol"

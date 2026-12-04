@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stock Move Explainer</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <h1>Stock Move Explainer</h1>
+    <a class="docs-link" href="/docs" target="_blank" rel="noopener">API docs</a>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar" aria-label="Stored tickers">
+      <form id="add-ticker" class="add-ticker">
+        <label for="ticker-input">Fetch a ticker</label>
+        <div class="add-row">
+          <input id="ticker-input" name="ticker" placeholder="e.g. NVDA" autocomplete="off"
+                 maxlength="15" required>
+          <select id="lookback-input" name="lookback" aria-label="Lookback window">
+            <option value="30">30 days</option>
+            <option value="90" selected>90 days</option>
+            <option value="180">180 days</option>
+            <option value="365">1 year</option>
+          </select>
+          <button type="submit">Fetch</button>
+        </div>
+        <p id="add-status" class="status" role="status"></p>
+      </form>
+
+      <div class="sidebar-head">
+        <h2>Stored tickers</h2>
+        <button id="reload-tickers" class="ghost" type="button" title="Reload list">↻</button>
+      </div>
+      <ul id="ticker-list" class="ticker-list"></ul>
+      <p id="ticker-empty" class="empty" hidden>Nothing stored yet. Fetch a ticker to start.</p>
+    </aside>
+
+    <section class="chat" aria-label="Chat">
+      <div class="chat-head">
+        <div>
+          <h2>Chat</h2>
+          <p class="hint">Ask about stored moves and the news behind them. Answers cite the
+            stored evidence.</p>
+        </div>
+        <div class="chat-controls">
+          <span id="focus-chip" class="chip" hidden>
+            Focus: <strong id="focus-ticker"></strong>
+            <button id="clear-focus" class="chip-x" type="button" aria-label="Clear focus">×</button>
+          </span>
+          <button id="new-chat" class="ghost" type="button">New chat</button>
+        </div>
+      </div>
+
+      <ol id="messages" class="messages" aria-live="polite"></ol>
+
+      <form id="chat-form" class="composer">
+        <textarea id="chat-input" rows="2" placeholder="Why did NVDA drop on Nov 20?"
+                  required></textarea>
+        <button id="send" type="submit">Send</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

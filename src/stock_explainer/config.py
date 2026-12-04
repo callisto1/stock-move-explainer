@@ -10,6 +10,10 @@ DEFAULT_MODELS = {
     "openrouter": "anthropic/claude-opus-5.5",
     "anthropic": "claude-opus-5-5",
 }
+DEFAULT_CHAT_MODELS = {
+    "openrouter": "openai/gpt-6.2-sol",
+    "anthropic": "claude-opus-5-5",
+}
 
 
 class Settings(BaseSettings):
@@ -39,6 +43,10 @@ class Settings(BaseSettings):
     # Model id in the provider's own naming; empty means the provider default below.
     orchestrator_model: str | None = None
     orchestrator_effort: Literal["low", "medium", "high"] = "medium"
+    # The chat endpoint has its own provider and model (an OpenAI model via OpenRouter by
+    # default), separate from the orchestrator that investigates moves.
+    chat_provider: Literal["openrouter", "anthropic"] = "openrouter"
+    chat_model: str | None = None
     max_agent_turns: int = Field(default=12, gt=0)
 
     # Comma-separated, in the order they are offered to the agent.
@@ -54,6 +62,10 @@ class Settings(BaseSettings):
     @property
     def resolved_orchestrator_model(self) -> str:
         return self.orchestrator_model or DEFAULT_MODELS[self.llm_provider]
+
+    @property
+    def resolved_chat_model(self) -> str:
+        return self.chat_model or DEFAULT_CHAT_MODELS[self.chat_provider]
 
     @property
     def enabled_signal_sources(self) -> list[str]:

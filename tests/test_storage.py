@@ -172,3 +172,34 @@ def test_database_from_an_earlier_version_gains_new_columns(tmp_path):
     repo = Repository(path)
 
     assert repo.get_movement("NVDA", date(2026, 3, 3)).failed_attempts == 0
+
+
+def test_ticker_summaries_count_moves_by_status_at_the_current_threshold(repo):
+    repo.upsert_company(CompanyProfile("NVDA", "NVIDIA", "Technology", "Semiconductors"))
+    repo.upsert_company(CompanyProfile("AMD", "AMD Inc", "Technology", "Semiconductors"))
+    repo.set_coverage("NVDA", date(2026, 3, 1), date(2026, 3, 20))
+    explained = repo.upsert_movement("NVDA", move(3, 4.2), None, None, 2.0)
+    repo.save_explanation(explained, explanation(news("https://a")))
+    failed = repo.upsert_movement("NVDA", move(4, -5.0), None, None, 2.0)
+    repo.mark_failed(failed, "boom")
+    repo.upsert_movement("NVDA", move(5, 2.5), None, None, 2.0)  # pending
+    repo.upsert_movement("NVDA", move(6, 1.0), None, None, 1.0)  # below current threshold
+
+    summaries = {s.ticker: s for s in repo.list_ticker_summaries(min_abs_pct=2.0)}
+
+    nvda = summaries["NVDA"]
+    assert (nvda.name, nvda.cached_from, nvda.cached_to) == (
+        "NVIDIA",
+        date(2026, 3, 1),
+        date(2026, 3, 20),
+    )
+    assert (nvda.movements, nvda.explained, nvda.pending, nvda.failed) == (3, 1, 1, 1)
+    assert nvda.last_explained_at is not None
+    amd = summaries["AMD"]
+    assert (amd.movements, amd.cached_from, amd.last_explained_at) == (0, None, None)
+
+
+def test_ticker_summaries_exclude_benchmarks_without_a_company_profile(repo):
+    repo.set_coverage("SPY", date(2026, 3, 1), date(2026, 3, 20))
+
+    assert repo.list_ticker_summaries(min_abs_pct=2.0) == []
