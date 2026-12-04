@@ -25,8 +25,10 @@ from stock_explainer.domain import (
     RankedEvidence,
     SourceType,
     TickerSummary,
+    UsageSummary,
+    UsageTotals,
 )
-from stock_explainer.llm.usage import Usage
+from stock_explainer.llm.usage import ModelCall, Usage
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS companies (
@@ -114,6 +116,22 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     model TEXT,
     created_at TEXT
 );
+
+-- One row per model call: the ledger behind GET /usage.
+CREATE TABLE IF NOT EXISTS model_calls (
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ticker TEXT,
+    provider TEXT,
+    model TEXT,
+    input_tokens INTEGER NOT NULL,
+    cached_input_tokens INTEGER NOT NULL,
+    cache_write_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cost_usd REAL
+);
+CREATE INDEX IF NOT EXISTS model_calls_at ON model_calls (at);
 
 -- Full-text index over each explained move: its summary and its evidence. Used by chat
 -- to find moves relevant to a question without calling a model.
@@ -597,6 +615,70 @@ class Repository:
             total_cost_usd=row["total_cost_usd"],
         )
 
+    # --- model call ledger -----------------------------------------------------
+
+    def record_model_calls(self, calls: list[ModelCall], kind: str, ticker: str | None) -> None:
+        if not calls:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT INTO model_calls (at, kind, ticker, provider, model, input_tokens, "
+                "cached_input_tokens, cache_write_tokens, output_tokens, cost_usd) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        c.at,
+                        kind,
+                        ticker,
+                        c.provider,
+                        c.model,
+                        c.usage.input_tokens,
+                        c.usage.cached_input_tokens,
+                        c.usage.cache_write_tokens,
+                        c.usage.output_tokens,
+                        c.usage.cost_usd,
+                    )
+                    for c in calls
+                ],
+            )
+
+    def usage_summary(self, days: int = 30) -> UsageSummary:
+        totals_sql = (
+            "COUNT(*) AS calls, COALESCE(SUM(input_tokens), 0) AS input_tokens, "
+            "COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens, "
+            "COALESCE(SUM(output_tokens), 0) AS output_tokens, "
+            "COALESCE(SUM(cost_usd), 0) AS cost_usd"
+        )
+
+        def grouped(conn: sqlite3.Connection, column: str, limit: int) -> list[UsageTotals]:
+            rows = conn.execute(
+                f"SELECT {column} AS key, {totals_sql} FROM model_calls "
+                f"WHERE {column} IS NOT NULL GROUP BY key "
+                "ORDER BY cost_usd DESC, calls DESC, key LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [_usage_totals(r) for r in rows]
+
+        with self._connect() as conn:
+            overall = conn.execute(f"SELECT NULL AS key, {totals_sql} FROM model_calls").fetchone()
+            by_day = [
+                _usage_totals(r)
+                for r in conn.execute(
+                    f"SELECT substr(at, 1, 10) AS key, {totals_sql} FROM model_calls "
+                    "GROUP BY key ORDER BY key DESC LIMIT ?",
+                    (days,),
+                ).fetchall()
+            ]
+            first = conn.execute("SELECT MIN(at) AS first FROM model_calls").fetchone()
+            return UsageSummary(
+                totals=_usage_totals(overall),
+                by_kind=grouped(conn, "kind", 10),
+                by_model=grouped(conn, "model", 20),
+                by_ticker=grouped(conn, "ticker", 50),
+                by_day=by_day,
+                first_call_at=first["first"],
+            )
+
     # --- chat ------------------------------------------------------------------
 
     def create_chat_session(self, session_id: str, title: str) -> None:
@@ -683,6 +765,17 @@ class Repository:
         with self._connect() as conn:
             deleted = conn.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
         return deleted.rowcount > 0
+
+
+def _usage_totals(row: sqlite3.Row) -> UsageTotals:
+    return UsageTotals(
+        key=row["key"],
+        calls=row["calls"],
+        input_tokens=row["input_tokens"],
+        cached_input_tokens=row["cached_input_tokens"],
+        output_tokens=row["output_tokens"],
+        cost_usd=round(row["cost_usd"], 8),
+    )
 
 
 def _ranked_evidence_from_row(row: sqlite3.Row) -> RankedEvidence:

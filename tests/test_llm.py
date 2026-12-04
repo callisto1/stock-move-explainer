@@ -408,3 +408,19 @@ def test_anthropic_records_usage_and_turns_on_caching():
     # Anthropic reports uncached input separately; totals include the cached part.
     assert (meter.total.input_tokens, meter.total.cached_input_tokens) == (1200, 900)
     assert meter.total.cost_usd is None  # the Messages API does not report cost
+
+
+def test_providers_label_recorded_calls_with_their_model():
+    from stock_explainer.llm.usage import metering
+
+    stub = OpenRouterStub(completion({"role": "assistant", "content": "ok"}, "stop"))
+    client = FakeAnthropic([response("end_turn", text("ok"))])
+
+    with metering() as meter:
+        openrouter(stub).start("s", [("user", "u")], []).step()
+        AnthropicProvider(client, "claude-opus-5-5").start("s", [("user", "u")], []).step()
+
+    assert [(c.provider, c.model) for c in meter.calls] == [
+        ("openrouter", "anthropic/claude-opus-5.5"),
+        ("anthropic", "claude-opus-5-5"),
+    ]

@@ -19,9 +19,11 @@ from stock_explainer.domain import (
     SourceType,
 )
 from stock_explainer.llm import AssistantTurn, StopReason, ToolCall
+from stock_explainer.llm.base import AccountBalance
 from stock_explainer.prices import PriceService
 from stock_explainer.reports import ReportService
 from stock_explainer.storage import Repository
+from stock_explainer.usage_report import UsageService
 from tests.fakes import FakeExplainer, FakePriceProvider, FakeProvider
 
 TODAY = date(2026, 3, 13)
@@ -88,7 +90,10 @@ def client(tmp_path, explainer, model):
     prices = PriceService(repo, provider, today=lambda: TODAY)
     reports = ReportService(settings, repo, prices, explainer, today=lambda: TODAY)
     chat = ChatService(settings, model, repo, today=lambda: TODAY)
-    services = Services(settings=settings, reports=reports, chat=chat, today=lambda: TODAY)
+    usage = UsageService(repo, lambda: AccountBalance("openrouter", 10.0, 2.5, 7.5))
+    services = Services(
+        settings=settings, reports=reports, chat=chat, usage=usage, today=lambda: TODAY
+    )
     return TestClient(create_app(services))
 
 
@@ -534,3 +539,48 @@ def test_deleted_chat_is_gone(client, model):
     assert client.get(f"/chat/sessions/{session_id}").status_code == 404
     assert client.delete(f"/chat/sessions/{session_id}").status_code == 404
     assert client.get("/chat/sessions").json() == {"sessions": []}
+
+
+# --- usage report ----------------------------------------------------------------------
+
+
+def test_usage_report_shows_ledger_totals_breakdowns_and_balance(client, model):
+    from stock_explainer.llm.usage import Usage, record_usage
+
+    class MeteredTurns(list):
+        def pop(self, index=-1):
+            record_usage(
+                Usage(2000, 120, 1500, 0, 0.004), provider="openrouter", model="openai/sol"
+            )
+            return super().pop(index)
+
+    model.turns = MeteredTurns([answer("Hi.")])
+    client.post("/chat", json={"message": "Hello"})
+
+    body = client.get("/usage").json()
+
+    assert body["totals"] == {
+        "calls": 1,
+        "input_tokens": 2000,
+        "cached_input_tokens": 1500,
+        "output_tokens": 120,
+        "cost_usd": 0.004,
+    }
+    assert [r["key"] for r in body["by_kind"]] == ["chat"]
+    assert [r["key"] for r in body["by_model"]] == ["openai/sol"]
+    assert body["by_day"][0]["calls"] == 1
+    assert body["account"] == {
+        "provider": "openrouter",
+        "total_credits_usd": 10.0,
+        "total_usage_usd": 2.5,
+        "remaining_usd": 7.5,
+    }
+    assert body["account_error"] is None
+    assert body["recorded_since"] is not None
+
+
+def test_usage_report_before_any_call(client):
+    body = client.get("/usage").json()
+
+    assert body["totals"]["calls"] == 0 and body["by_model"] == []
+    assert body["recorded_since"] is None

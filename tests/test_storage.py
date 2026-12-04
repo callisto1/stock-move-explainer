@@ -349,3 +349,52 @@ def test_chats_from_an_older_database_are_kept(tmp_path):
     [session] = repo.list_chat_sessions(limit=10)
     assert (session.title, session.messages) == ("Why?", 2)
     assert [m.content for m in repo.get_chat_messages("s1")] == ["Why?", "Because."]
+
+
+# --- model call ledger -----------------------------------------------------------------
+
+
+def test_usage_summary_totals_and_breaks_down_recorded_calls(repo):
+    from stock_explainer.llm.usage import ModelCall, Usage
+
+    def call(model, tokens_in, out, cached, cost, day):
+        return ModelCall(
+            "openrouter",
+            model,
+            Usage(tokens_in, out, cached, 0, cost),
+            at=f"2026-12-0{day}T10:00:00+00:00",
+        )
+
+    repo.record_model_calls(
+        [
+            call("anthropic/opus", 1000, 100, 400, 0.05, 3),
+            call("anthropic/opus", 2000, 200, 1500, 0.06, 4),
+        ],
+        kind="investigation",
+        ticker="NVDA",
+    )
+    repo.record_model_calls([call("openai/sol", 500, 50, 0, 0.01, 4)], kind="chat", ticker=None)
+    repo.record_model_calls(
+        [call("anthropic/opus", 100, 10, 0, None, 4)], kind="investigation", ticker="KO"
+    )
+
+    summary = repo.usage_summary()
+
+    t = summary.totals
+    assert (t.calls, t.input_tokens, t.cached_input_tokens, t.output_tokens) == (4, 3600, 1900, 360)
+    assert t.cost_usd == pytest.approx(0.12)
+    assert [(r.key, r.calls) for r in summary.by_kind] == [("investigation", 3), ("chat", 1)]
+    assert [(r.key, round(r.cost_usd, 2)) for r in summary.by_model] == [
+        ("anthropic/opus", 0.11),
+        ("openai/sol", 0.01),
+    ]
+    assert [r.key for r in summary.by_ticker] == ["NVDA", "KO"]
+    assert [(r.key, r.calls) for r in summary.by_day] == [("2026-12-04", 3), ("2026-12-03", 1)]
+    assert summary.first_call_at == "2026-12-03T10:00:00+00:00"
+
+
+def test_usage_summary_is_empty_before_any_call(repo):
+    summary = repo.usage_summary()
+
+    assert summary.totals.calls == 0 and summary.totals.cost_usd == 0
+    assert summary.by_model == [] and summary.first_call_at is None

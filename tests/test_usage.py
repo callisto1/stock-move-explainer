@@ -42,3 +42,15 @@ def test_meters_in_parallel_threads_do_not_mix():
         t.join()
 
     assert results == {"a": 3, "b": 5}
+
+
+def test_meter_keeps_each_call_with_its_provider_and_model():
+    with metering() as meter:
+        record_usage(Usage(10, 5, cost_usd=0.01), provider="openrouter", model="anthropic/x")
+        record_usage(Usage(20, 5, cost_usd=0.02), provider="openrouter", model="openai/y")
+
+    assert [(c.provider, c.model, c.usage.input_tokens) for c in meter.calls] == [
+        ("openrouter", "anthropic/x", 10),
+        ("openrouter", "openai/y", 20),
+    ]
+    assert all(c.at for c in meter.calls)

@@ -62,6 +62,16 @@ class Conversation(Protocol):
     def add_user_message(self, text: str) -> None: ...
 
 
+@dataclass(frozen=True)
+class AccountBalance:
+    """A provider account's credit, in dollars."""
+
+    provider: str
+    total_credits_usd: float
+    total_usage_usd: float
+    remaining_usd: float
+
+
 class ModelProvider(Protocol):
     name: str
     model: str

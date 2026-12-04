@@ -134,6 +134,28 @@ class TickerSummary:
 
 
 @dataclass(frozen=True)
+class UsageTotals:
+    key: str | None
+    calls: int
+    input_tokens: int
+    cached_input_tokens: int
+    output_tokens: int
+    cost_usd: float
+
+
+@dataclass(frozen=True)
+class UsageSummary:
+    """Model usage recorded in the call ledger, overall and broken down."""
+
+    totals: UsageTotals
+    by_kind: list[UsageTotals]
+    by_model: list[UsageTotals]
+    by_ticker: list[UsageTotals]
+    by_day: list[UsageTotals]
+    first_call_at: str | None
+
+
+@dataclass(frozen=True)
 class ChatSessionSummary:
     id: str
     title: str

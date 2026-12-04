@@ -131,6 +131,10 @@ class ChatService:
                 answer, citation_ids = self._answer([*history, ("user", prompt)])
             except ModelError as error:
                 raise ChatError(str(error)) from error
+            finally:
+                # Calls are paid for whether or not they produced a usable answer.
+                ledger_ticker = focus or (context.tickers[0] if context.tickers else None)
+                self._repository.record_model_calls(meter.calls, kind="chat", ticker=ledger_ticker)
         citations = _resolve_citations(citation_ids, context)
 
         # Sessions and history are written only after a successful turn. Each turn keeps the

@@ -270,6 +270,10 @@ class ReportService:
                     movement.id, str(error) or type(error).__name__, meter.total.cost_usd
                 )
                 return
+            finally:
+                self._repository.record_model_calls(
+                    meter.calls, kind="investigation", ticker=movement.ticker
+                )
         usage = meter.total if meter.total.calls else None
         logger.info(
             "Explained %s %s: %s",

@@ -403,6 +403,7 @@ function startPolling() {
 }
 
 function stopPolling() {
+  if (state.pollTimer) loadUsage(); // investigations just finished: spend changed
   clearInterval(state.pollTimer);
   state.pollTimer = null;
 }
@@ -476,6 +477,7 @@ async function sendMessage(event) {
       renderMarkdown(answer.answer) +
       renderCitations(answer.citations) +
       renderUsage(answer.model, answer.usage);
+    loadUsage();
   } catch (error) {
     pending.className = "message assistant error";
     pending.innerHTML = `<p>${escapeHtml(error.message)}</p>`;
@@ -621,7 +623,113 @@ function showWelcome() {
   );
 }
 
+// --- usage and spend -------------------------------------------------------------------
+
+function formatCount(n) {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  return formatTokens(n);
+}
+
+function usageTable(title, rows, keyLabel, formatKey = (k) => escapeHtml(k)) {
+  if (!rows.length) return "";
+  const maxCost = Math.max(...rows.map((r) => r.cost_usd), 0.000001);
+  const body = rows
+    .map(
+      (r) => `
+      <tr>
+        <td class="usage-key">${formatKey(r.key)}</td>
+        <td class="num">${r.calls}</td>
+        <td class="num">${formatCount(r.input_tokens)}</td>
+        <td class="num">${formatCount(r.cached_input_tokens)}</td>
+        <td class="num">${formatCount(r.output_tokens)}</td>
+        <td class="num cost-cell">
+          <span class="cost-bar" style="width:${Math.round((r.cost_usd / maxCost) * 100)}%"></span>
+          <span>${formatCost(r.cost_usd)}</span>
+        </td>
+      </tr>`,
+    )
+    .join("");
+  return `
+    <section class="usage-section">
+      <h3>${title}</h3>
+      <table class="usage-table">
+        <thead><tr>
+          <th>${keyLabel}</th><th class="num">Calls</th><th class="num">Input</th>
+          <th class="num">Cached</th><th class="num">Output</th><th class="num">Cost</th>
+        </tr></thead>
+        <tbody>${body}</tbody>
+      </table>
+    </section>`;
+}
+
+function renderUsageReport(report) {
+  const t = report.totals;
+  const parts = [];
+
+  const a = report.account;
+  if (a) {
+    const usedPct = a.total_credits_usd ? Math.min((a.total_usage_usd / a.total_credits_usd) * 100, 100) : 0;
+    parts.push(`
+      <section class="account">
+        <div class="account-line">
+          <strong>${formatCost(a.remaining_usd)}</strong> left on your OpenRouter account
+          <span class="hint">· ${formatCost(a.total_usage_usd)} spent of ${formatCost(a.total_credits_usd)} bought</span>
+        </div>
+        <div class="account-bar"><span style="width:${usedPct.toFixed(1)}%"></span></div>
+        <p class="hint">Account-wide, as OpenRouter reports it (includes anything else using this key).</p>
+      </section>`);
+  } else if (report.account_error) {
+    parts.push(`<p class="error">Could not read the account balance: ${escapeHtml(report.account_error)}</p>`);
+  }
+
+  const cachedPct = t.input_tokens ? Math.round((t.cached_input_tokens / t.input_tokens) * 100) : 0;
+  parts.push(`
+    <section class="usage-tiles">
+      <div class="tile"><span class="tile-label">Spent by this app</span><strong>${formatCost(t.cost_usd)}</strong></div>
+      <div class="tile"><span class="tile-label">Model calls</span><strong>${t.calls}</strong></div>
+      <div class="tile"><span class="tile-label">Input tokens</span><strong>${formatCount(t.input_tokens)}</strong>
+        <span class="hint">${cachedPct}% from cache</span></div>
+      <div class="tile"><span class="tile-label">Output tokens</span><strong>${formatCount(t.output_tokens)}</strong></div>
+    </section>`);
+
+  if (!t.calls) {
+    parts.push(`<p class="hint">No model calls recorded yet. Fetch a ticker or ask a question.</p>`);
+  } else {
+    const kindLabel = (k) => (k === "investigation" ? "Investigating moves" : k === "chat" ? "Chat" : escapeHtml(k));
+    parts.push(usageTable("By model", report.by_model, "Model"));
+    parts.push(usageTable("By activity", report.by_kind, "Activity", kindLabel));
+    parts.push(usageTable("By ticker", report.by_ticker, "Ticker"));
+    parts.push(usageTable("By day (UTC)", report.by_day, "Day", (k) => formatDate(k)));
+    parts.push(
+      `<p class="hint">Recorded since ${formatTimestamp(report.recorded_since)}. Every call made
+      while investigating moves or answering chat is counted, including failed attempts.</p>`,
+    );
+  }
+  return parts.join("");
+}
+
+async function loadUsage() {
+  const body = $("usage-body");
+  try {
+    const report = await api("/usage");
+    body.innerHTML = renderUsageReport(report);
+    $("usage-badge").textContent = report.totals.calls ? ` · ${formatCost(report.totals.cost_usd)}` : "";
+  } catch (error) {
+    body.innerHTML = `<p class="error">${escapeHtml(error.message)}</p>`;
+  }
+}
+
 // --- wiring ----------------------------------------------------------------------------
+
+$("usage-open").addEventListener("click", () => {
+  $("usage-dialog").showModal();
+  loadUsage();
+});
+$("usage-close").addEventListener("click", () => $("usage-dialog").close());
+$("usage-refresh").addEventListener("click", loadUsage);
+$("usage-dialog").addEventListener("click", (event) => {
+  if (event.target === $("usage-dialog")) $("usage-dialog").close(); // click outside closes
+});
 
 $("add-ticker").addEventListener("submit", fetchTicker);
 $("reload-tickers").addEventListener("click", loadTickers);
@@ -675,6 +783,7 @@ $("history-list").addEventListener("click", (event) => {
   if (open) openChat(open.dataset.session);
 });
 
+loadUsage();
 const savedTicker = localStorage.getItem(FOCUS_KEY);
 loadTickers().then(() => {
   if (savedTicker) selectTicker(savedTicker);

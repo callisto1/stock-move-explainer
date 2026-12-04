@@ -10,8 +10,24 @@
 <body>
   <header class="topbar">
     <h1>Stock Move Explainer</h1>
-    <a class="docs-link" href="/docs" target="_blank" rel="noopener">API docs</a>
+    <div class="topbar-actions">
+      <button id="usage-open" class="ghost" type="button" aria-haspopup="dialog">
+        Usage<span id="usage-badge" class="usage-badge"></span>
+      </button>
+      <a class="docs-link" href="/docs" target="_blank" rel="noopener">API docs</a>
+    </div>
   </header>
+
+  <dialog id="usage-dialog" class="usage-dialog" aria-labelledby="usage-title">
+    <div class="usage-dialog-head">
+      <h2 id="usage-title">Model usage and spend</h2>
+      <div>
+        <button id="usage-refresh" class="ghost small" type="button">Refresh</button>
+        <button id="usage-close" class="ghost small" type="button" aria-label="Close">×</button>
+      </div>
+    </div>
+    <div id="usage-body" class="usage-body"><p class="hint">Loading…</p></div>
+  </dialog>
 
   <main class="layout">
     <aside class="sidebar" aria-label="Stored tickers">

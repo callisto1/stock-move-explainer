@@ -196,3 +196,30 @@ def test_history_keeps_the_question_not_the_retrieved_context(repo):
 def test_unusable_replies_are_errors(repo, turn):
     with pytest.raises(ChatError):
         chat_service(repo, FakeProvider([turn])).ask("Hi", None, None)
+
+
+def test_chat_calls_go_into_the_ledger_even_when_the_answer_fails(repo):
+    from stock_explainer.llm.usage import Usage, record_usage
+
+    class MeteredProvider(FakeProvider):
+        def start(self, system, messages, tools, server_tools=None):
+            conversation = super().start(system, messages, tools, server_tools)
+            original = conversation.step
+
+            def step():
+                record_usage(Usage(900, 30, 0, 0, 0.002), provider="openrouter", model="openai/sol")
+                return original()
+
+            conversation.step = step
+            return conversation
+
+    provider = MeteredProvider([submit("An SEC probe."), AssistantTurn(StopReason.REFUSAL)])
+    service = chat_service(repo, provider)
+    service.ask("Why did NVDA drop?", None, "NVDA")
+    with pytest.raises(ChatError):
+        service.ask("And then?", None, None)
+
+    summary = repo.usage_summary()
+    assert [(r.key, r.calls) for r in summary.by_kind] == [("chat", 2)]
+    assert [r.key for r in summary.by_model] == ["openai/sol"]
+    assert [r.key for r in summary.by_ticker] == ["NVDA"]

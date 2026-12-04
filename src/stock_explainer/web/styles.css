@@ -433,3 +433,71 @@ button.small { padding: 0.25rem 0.6rem; font-size: 0.82rem; }
 }
 .chat-head { flex-wrap: wrap; }
 .chat-head > div:first-child { flex: 1 1 12rem; }
+
+/* --- usage dialog ----------------------------------------------------------------- */
+
+.topbar-actions { display: flex; align-items: center; gap: 0.9rem; }
+.topbar-actions button { padding: 0.3rem 0.7rem; font-size: 0.88rem; }
+.usage-badge { color: var(--accent); }
+.usage-dialog {
+  width: min(860px, 94vw);
+  max-height: 88vh;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--text);
+}
+.usage-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.usage-dialog-head {
+  position: sticky;
+  top: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0.9rem 1.25rem;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.usage-body { padding: 1rem 1.25rem 1.25rem; display: grid; gap: 1.1rem; }
+.account { display: grid; gap: 0.4rem; }
+.account-line strong { font-size: 1.15rem; }
+.account-bar { height: 0.5rem; border-radius: 999px; background: var(--ok-soft); overflow: hidden; }
+.account-bar span { display: block; height: 100%; background: var(--warn); }
+.usage-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.6rem; }
+.tile {
+  display: grid;
+  gap: 0.15rem;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.tile strong { font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+.tile-label { font-size: 0.78rem; color: var(--muted); }
+.usage-section h3 { margin: 0 0 0.4rem; font-size: 0.9rem; }
+.usage-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+.usage-table th {
+  text-align: left;
+  font-weight: 550;
+  color: var(--muted);
+  font-size: 0.75rem;
+  padding: 0.3rem 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+.usage-table td { padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--border); }
+.usage-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.usage-key { max-width: 16rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cost-cell { position: relative; min-width: 7rem; }
+.cost-bar {
+  position: absolute;
+  right: 0.5rem;
+  top: 50%;
+  height: 1.2rem;
+  transform: translateY(-50%);
+  background: var(--accent-soft);
+  border-radius: 4px;
+  z-index: 0;
+}
+.cost-cell span:last-child { position: relative; z-index: 1; }
+@media (max-width: 760px) { .usage-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

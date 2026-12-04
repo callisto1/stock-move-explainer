@@ -15,9 +15,11 @@ from stock_explainer.domain import (
     RankedEvidence,
     SourceType,
     TickerSummary,
+    UsageTotals,
 )
 from stock_explainer.llm.usage import Usage
 from stock_explainer.reports import TickerReport
+from stock_explainer.usage_report import UsageReport
 
 
 class EvidenceSourceOut(BaseModel):
@@ -327,6 +329,72 @@ class ChatMessageOut(BaseModel):
 class ChatSessionDetailOut(BaseModel):
     session_id: str
     messages: list[ChatMessageOut]
+
+
+class UsageTotalsOut(BaseModel):
+    calls: int
+    input_tokens: int = Field(description="All prompt tokens, cached ones included.")
+    cached_input_tokens: int = Field(description="Prompt tokens read from the provider's cache.")
+    output_tokens: int = Field(description="Completion tokens, reasoning included.")
+    cost_usd: float = Field(description="Sum of the cost the provider reported per call.")
+
+
+class UsageRowOut(UsageTotalsOut):
+    key: str
+
+
+class AccountBalanceOut(BaseModel):
+    provider: str
+    total_credits_usd: float
+    total_usage_usd: float
+    remaining_usd: float
+
+
+class UsageReportOut(BaseModel):
+    recorded_since: str | None = Field(description="Time of the first call in the ledger.")
+    totals: UsageTotalsOut
+    by_kind: list[UsageRowOut] = Field(description="investigation or chat")
+    by_model: list[UsageRowOut]
+    by_ticker: list[UsageRowOut]
+    by_day: list[UsageRowOut] = Field(description="Most recent day first (UTC).")
+    account: AccountBalanceOut | None = Field(description="The provider account's credit.")
+    account_error: str | None
+
+
+def _usage_totals_out(totals: UsageTotals) -> dict:
+    return {
+        "calls": totals.calls,
+        "input_tokens": totals.input_tokens,
+        "cached_input_tokens": totals.cached_input_tokens,
+        "output_tokens": totals.output_tokens,
+        "cost_usd": round(totals.cost_usd, 6),
+    }
+
+
+def usage_report_out(report: UsageReport) -> UsageReportOut:
+    summary = report.summary
+
+    def rows(items: list[UsageTotals]) -> list[UsageRowOut]:
+        return [UsageRowOut(key=i.key, **_usage_totals_out(i)) for i in items]
+
+    balance = report.balance
+    return UsageReportOut(
+        recorded_since=summary.first_call_at,
+        totals=UsageTotalsOut(**_usage_totals_out(summary.totals)),
+        by_kind=rows(summary.by_kind),
+        by_model=rows(summary.by_model),
+        by_ticker=rows(summary.by_ticker),
+        by_day=rows(summary.by_day),
+        account=AccountBalanceOut(
+            provider=balance.provider,
+            total_credits_usd=round(balance.total_credits_usd, 6),
+            total_usage_usd=round(balance.total_usage_usd, 6),
+            remaining_usd=round(balance.remaining_usd, 6),
+        )
+        if balance
+        else None,
+        account_error=report.balance_error,
+    )
 
 
 class ErrorBody(BaseModel):

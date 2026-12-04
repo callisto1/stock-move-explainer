@@ -112,7 +112,7 @@ class AnthropicProvider:
             fallbacks="default",
             **kwargs,
         )
-        record_usage(_usage(getattr(response, "usage", None)))
+        record_usage(_usage(getattr(response, "usage", None)), provider=self.name, model=self.model)
         return response
 
     def complete_json(self, system, user, schema, timeout_seconds) -> dict[str, Any]:

@@ -10,7 +10,8 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 
 @dataclass(frozen=True)
@@ -37,18 +38,35 @@ class Usage:
 NO_USAGE = Usage(calls=0)
 
 
+@dataclass(frozen=True)
+class ModelCall:
+    """One model call, as reported by the provider."""
+
+    provider: str | None
+    model: str | None
+    usage: Usage
+    at: str = field(default_factory=lambda: datetime.now(UTC).isoformat(timespec="seconds"))
+
+
 class UsageMeter:
     def __init__(self):
         self._total = NO_USAGE
+        self._calls: list[ModelCall] = []
         self._lock = threading.Lock()
 
-    def add(self, usage: Usage) -> None:
+    def add(self, call: ModelCall) -> None:
         with self._lock:
-            self._total = self._total + usage
+            self._total = self._total + call.usage
+            self._calls.append(call)
 
     @property
     def total(self) -> Usage:
         return self._total
+
+    @property
+    def calls(self) -> list[ModelCall]:
+        with self._lock:
+            return list(self._calls)
 
 
 _current_meter: ContextVar[UsageMeter | None] = ContextVar("usage_meter", default=None)
@@ -64,7 +82,7 @@ def metering() -> Iterator[UsageMeter]:
         _current_meter.reset(token)
 
 
-def record_usage(usage: Usage) -> None:
+def record_usage(usage: Usage, provider: str | None = None, model: str | None = None) -> None:
     meter = _current_meter.get()
     if meter is not None:
-        meter.add(usage)
+        meter.add(ModelCall(provider, model, usage))

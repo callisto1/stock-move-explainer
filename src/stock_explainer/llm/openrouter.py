@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 
 from stock_explainer.llm.base import (
+    AccountBalance,
     AssistantTurn,
     ModelError,
     StopReason,
@@ -152,7 +153,7 @@ class OpenRouterProvider:
             raise ModelError(f"OpenRouter error: {message}")
         if not data.get("choices"):
             raise ModelError("OpenRouter returned no choices")
-        record_usage(_usage(data.get("usage")))
+        record_usage(_usage(data.get("usage")), provider=self.name, model=self.model)
         return data
 
     def _post_with_retries(
@@ -257,3 +258,32 @@ def _parse_json(text: str | None) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ModelError("The model returned JSON that is not an object")
     return value
+
+
+OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
+
+
+class OpenRouterAccount:
+    """Reads the account's credit balance (bought and spent so far, in dollars)."""
+
+    def __init__(self, api_key: str, http_client: httpx.Client | None = None):
+        self._api_key = api_key
+        self._http = http_client or httpx.Client(timeout=15.0)
+
+    def balance(self) -> AccountBalance:
+        try:
+            response = self._http.get(
+                OPENROUTER_CREDITS_URL, headers={"Authorization": f"Bearer {self._api_key}"}
+            )
+        except httpx.HTTPError as error:
+            raise ModelError(f"Could not reach OpenRouter: {error}") from error
+        if response.status_code != 200:
+            raise ModelError(
+                f"OpenRouter returned HTTP {response.status_code}: {_error_message(response)}"
+            )
+        try:
+            data = response.json()["data"]
+            total, used = float(data["total_credits"]), float(data["total_usage"])
+        except (ValueError, KeyError, TypeError) as error:
+            raise ModelError("OpenRouter returned an unexpected credits response") from error
+        return AccountBalance("openrouter", total, used, round(total - used, 6))

@@ -406,3 +406,18 @@ def test_ticker_list_counts_moves_being_investigated(tmp_path, provider):
     [summary] = service.list_tickers()
     assert (summary.explained, summary.investigating) == (3, 0)
     service.close()
+
+
+def test_investigation_calls_go_into_the_ledger_whether_they_succeed_or_fail(tmp_path, provider):
+    explainer = MeteredExplainer(cost=0.01, error=ExplanationError("gave up"))
+    service = make_service(tmp_path, provider, explainer)
+    service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4))  # fails: 2 calls
+    explainer.error = None
+    service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4))  # succeeds: 2 calls
+
+    summary = service._repository.usage_summary()
+
+    assert summary.totals.calls == 4
+    assert summary.totals.cost_usd == pytest.approx(0.04)
+    assert [(r.key, r.calls) for r in summary.by_kind] == [("investigation", 4)]
+    assert [r.key for r in summary.by_ticker] == ["NVDA"]

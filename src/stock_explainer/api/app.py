@@ -27,13 +27,16 @@ from stock_explainer.api.schemas import (
     TickerReportOut,
     TickerSummaryOut,
     UsageOut,
+    UsageReportOut,
     report_out,
+    usage_report_out,
 )
 from stock_explainer.chat import ChatError, ChatService, ChatSessionNotFoundError, split_focus
 from stock_explainer.config import DEFAULT_MODELS, Settings
 from stock_explainer.domain import Category, PrimaryDriver
 from stock_explainer.explainer.agent import ExplainerAgent
 from stock_explainer.llm import ModelProvider, build_provider
+from stock_explainer.llm.openrouter import OpenRouterAccount
 from stock_explainer.prices import (
     PriceService,
     TickerNotFoundError,
@@ -44,6 +47,7 @@ from stock_explainer.reports import ReportService
 from stock_explainer.signals.registry import build_signal_sources
 from stock_explainer.storage import Repository
 from stock_explainer.tickers import InvalidTickerError, normalize_ticker
+from stock_explainer.usage_report import UsageService
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +59,7 @@ class Services:
     settings: Settings
     reports: ReportService
     chat: ChatService
+    usage: UsageService
     today: Callable[[], date] = market_today
 
 
@@ -103,7 +108,11 @@ def build_services(settings: Settings) -> Services:
         chat_provider.name,
         ", ".join(s.name for s in explainer.sources) or "none",
     )
-    return Services(settings=settings, reports=reports, chat=chat)
+    account = (
+        OpenRouterAccount(settings.openrouter_api_key) if settings.openrouter_api_key else None
+    )
+    usage = UsageService(repository, account.balance if account else None)
+    return Services(settings=settings, reports=reports, chat=chat, usage=usage)
 
 
 def _error(status_code: int, code: str, message: str) -> JSONResponse:
@@ -240,6 +249,12 @@ def create_app(services: Services | None = None) -> FastAPI:
             window_end,
         )
         return report_out(report, "all", None, None, 0.0, include_prices=False)
+
+    @app.get("/usage", response_model=UsageReportOut)
+    def usage_report() -> UsageReportOut:
+        """Model calls recorded in the ledger (tokens and dollars, overall and by kind, model,
+        ticker and day) and the OpenRouter account's balance, cached for a minute."""
+        return usage_report_out(services.usage.report())
 
     @app.get("/health")
     def health() -> dict[str, str]:
