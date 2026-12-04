@@ -81,8 +81,9 @@ The response always has the same shape. Abridged:
 }
 ```
 
-`status` is `explained`, `pending` (not explained yet because of the per-request cap) or
-`failed` (the error is in `error`; it is retried on the next request). Evidence `rank` 1 is
+`status` is `explained`, `pending` (not explained yet: over the per-request cap, or the
+move is today's and the session may still be open) or `failed` (the error is in `error`;
+it is retried on the next request). Evidence `rank` 1 is
 the most relevant. `source.type` is `news`, `market_data`, `document` or `model_analysis`.
 
 ### `POST /tickers/{ticker}/refresh`
@@ -155,6 +156,8 @@ back. Each adapter keeps the history in its own wire format, because providers n
 assistant messages replayed unchanged.
 
 * `openrouter` (default): OpenAI-compatible chat completions; one key reaches many models.
+  Transient failures (rate limits, provider errors, credit held by other in-flight
+  requests) are retried with backoff.
 * `anthropic`: the Messages API, with Anthropic's server-side refusal fallback and its
   built-in web search tool.
 
@@ -205,6 +208,7 @@ All settings are environment variables (or `.env`); see `.env.example`.
 | `MOVE_THRESHOLD_PCT`   | `2.0`                                          |
 | `DEFAULT_LOOKBACK_DAYS`/`MAX_LOOKBACK_DAYS` | `90` / `730`              |
 | `MAX_MOVES_EXPLAINED`  | `10` per request                               |
+| `EXPLAIN_CONCURRENCY`  | `3` moves explained in parallel                |
 | `ORCHESTRATOR_MODEL`   | `anthropic/claude-opus-5.5` (OpenRouter) or `claude-opus-5-5` (Anthropic) |
 | `ORCHESTRATOR_EFFORT`  | `medium` (`low`, `medium`, `high`)             |
 | `SIGNAL_SOURCES`       | `market_context,exa,specialists` (add `web_search` with Anthropic) |
@@ -237,6 +241,8 @@ With the `anthropic` provider, calls use Anthropic's server-side refusal fallbac
 * News from the move date and up to a few days before is relevant; after-hours news shows up
   in the next day's move.
 * An explanation, once stored, stays valid until someone calls `refresh`.
+* Today's move is shown but not explained until the next day, since the session may still be
+  open.
 * A failed explanation is retried on the next request.
 
 ## Limitations and next steps
@@ -245,6 +251,8 @@ With the `anthropic` provider, calls use Anthropic's server-side refusal fallbac
   the ranking drops anything the model was not shown, but the reasoning itself can still be
   wrong. An evaluation set of moves with known causes is the next thing I would build.
 * No background jobs, authentication or rate limiting.
+* A failed explanation is retried on every request for that window, so a persistent failure
+  (e.g. no credits) costs one agent attempt per request. A retry budget per move would fix it.
 * One sector ETF per sector; no peer group (e.g. "the other chip stocks") yet.
 * A volatility-adjusted threshold (e.g. 2σ of the stock's own daily moves) would suit very
   volatile and very quiet stocks better than a fixed percentage.

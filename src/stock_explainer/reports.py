@@ -1,6 +1,7 @@
 """Builds a ticker report: prices, detected moves, and explanations (cached or new)."""
 
 import logging
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
@@ -21,8 +22,6 @@ from stock_explainer.prices import MARKET_BENCHMARK, PriceService, sector_etf_fo
 from stock_explainer.storage import Repository
 
 logger = logging.getLogger(__name__)
-
-EXPLAIN_CONCURRENCY = 4
 
 
 class MoveExplainer(Protocol):
@@ -46,11 +45,13 @@ class ReportService:
         repository: Repository,
         prices: PriceService,
         explainer: MoveExplainer,
+        today: Callable[[], date] = date.today,
     ):
         self._settings = settings
         self._repository = repository
         self._prices = prices
         self._explainer = explainer
+        self._today = today
 
     def build_report(self, ticker: str, start: date, end: date) -> TickerReport:
         """Report for the window, explaining moves that have no explanation yet (or whose
@@ -68,7 +69,14 @@ class ReportService:
         self._record_moves(company, bars, start, end, threshold)
 
         movements = self._repository.list_movements(ticker, start, end, threshold)
-        to_explain = [m for m in movements if force or m.status is not MovementStatus.EXPLAINED]
+        # Today's move stays pending: the session may still be open, so the size of the
+        # move (and the news behind it) can still change.
+        today = self._today()
+        to_explain = [
+            m
+            for m in movements
+            if m.date < today and (force or m.status is not MovementStatus.EXPLAINED)
+        ]
         to_explain.sort(key=lambda m: abs(m.pct_change), reverse=True)
         self._explain(company, bars, to_explain[: self._settings.max_moves_explained])
 
@@ -113,7 +121,7 @@ class ReportService:
             (movement, _context(company, movement, previous_close, sector_etf))
             for movement in movements
         ]
-        with ThreadPoolExecutor(max_workers=EXPLAIN_CONCURRENCY) as pool:
+        with ThreadPoolExecutor(max_workers=self._settings.explain_concurrency) as pool:
             list(pool.map(lambda pair: self._explain_one(*pair), contexts))
 
     def _explain_one(self, movement: Movement, context: MoveContext) -> None:

@@ -86,7 +86,7 @@ def client(tmp_path, explainer, model):
     settings = Settings(database_path=tmp_path / "api.db", default_lookback_days=30)
     repo = Repository(settings.database_path)
     prices = PriceService(repo, provider, today=lambda: TODAY)
-    reports = ReportService(settings, repo, prices, explainer)
+    reports = ReportService(settings, repo, prices, explainer, today=lambda: TODAY)
     chat = ChatService(settings, model, repo, reports, today=lambda: TODAY)
     services = Services(settings=settings, reports=reports, chat=chat, today=lambda: TODAY)
     return TestClient(create_app(services))

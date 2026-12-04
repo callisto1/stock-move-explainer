@@ -59,12 +59,11 @@ def provider():
     return p  # no XLK data: the sector benchmark is unavailable
 
 
-def make_service(tmp_path, provider, explainer, **settings):
+def make_service(tmp_path, provider, explainer, today=TODAY, **settings):
     repo = Repository(tmp_path / "t.db")
     settings = Settings(**{"move_threshold_pct": 2.0, "max_moves_explained": 10, **settings})
-    return ReportService(
-        settings, repo, PriceService(repo, provider, today=lambda: TODAY), explainer
-    )
+    prices = PriceService(repo, provider, today=lambda: today)
+    return ReportService(settings, repo, prices, explainer, today=lambda: today)
 
 
 def test_report_detects_moves_with_market_context_and_explains_them(tmp_path, provider):
@@ -181,3 +180,17 @@ def test_explained_evidence_is_persisted(tmp_path, provider):
     [movement] = service.build_report("NVDA", date(2026, 3, 4), date(2026, 3, 4)).movements
 
     assert movement.explanation.evidence[0].item.uri == "https://n"
+
+
+def test_todays_move_is_recorded_but_not_explained_while_the_session_may_be_open(
+    tmp_path, provider
+):
+    explainer = FakeExplainer()
+    service = make_service(tmp_path, provider, explainer, today=date(2026, 3, 12))
+
+    report = service.build_report("NVDA", date(2026, 3, 11), date(2026, 3, 12))
+
+    [movement] = report.movements
+    assert movement.date == date(2026, 3, 12)
+    assert movement.status is MovementStatus.PENDING
+    assert explainer.contexts == []
