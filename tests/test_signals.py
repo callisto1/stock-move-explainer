@@ -15,7 +15,7 @@ from stock_explainer.signals.specialists import (
     SpecialistSource,
     load_specialist_configs,
 )
-from stock_explainer.signals.web_search import parse_web_search_result
+from stock_explainer.signals.web_search import WebSearchError, WebSearchSource
 from tests.fakes import FakeModelClient
 
 
@@ -49,24 +49,35 @@ def test_market_context_without_benchmarks_adds_nothing():
 
 
 def test_web_search_results_become_news_evidence():
-    block = {
-        "type": "web_search_tool_result",
-        "content": [
-            {"type": "web_search_result", "url": "https://x.com/a", "title": "A", "page_age": "1d"},
-            {"type": "web_search_result", "url": "https://x.com/b", "title": None},
-        ],
-    }
+    from stock_explainer.llm.base import WebSearchResult
+    from tests.fakes import FakeWebSearcher
 
-    items = parse_web_search_result(block)
+    searcher = FakeWebSearcher(
+        [
+            WebSearchResult("https://x.com/a", "A", "snippet"),
+            WebSearchResult("https://x.com/b", "https://x.com/b", None),
+        ]
+    )
+    [tool] = WebSearchSource(searcher, max_results=5).tools(context())
 
-    assert [(i.uri, i.title) for i in items] == [
-        ("https://x.com/a", "A"),
-        ("https://x.com/b", "https://x.com/b"),
+    items = tool.handler({"query": "Nvidia November 2026"})
+
+    assert tool.name == "search_web"
+    assert searcher.queries == [("Nvidia November 2026", 5)]
+    assert [(i.uri, i.source_type, i.source_name, i.excerpt) for i in items] == [
+        ("https://x.com/a", SourceType.NEWS, "web_search", "snippet"),
+        ("https://x.com/b", SourceType.NEWS, "web_search", None),
     ]
 
 
-def test_web_search_error_result_yields_no_evidence():
-    assert parse_web_search_result({"content": {"error_code": "max_uses_exceeded"}}) == []
+def test_web_search_rejects_an_empty_query_without_searching():
+    from tests.fakes import FakeWebSearcher
+
+    searcher = FakeWebSearcher()
+
+    with pytest.raises(WebSearchError):
+        WebSearchSource(searcher, max_results=5).search({"query": "  "})
+    assert searcher.queries == []
 
 
 # --- exa -----------------------------------------------------------------------------
@@ -193,7 +204,7 @@ def test_load_specialists_from_yaml(tmp_path):
 
     assert config.system_prompt == "You know chips."
     assert config.tickers == ["NVDA"]
-    assert config.provider is None and config.model is None  # same as the orchestrator
+    assert config.model is None  # same model as the orchestrator
 
 
 def test_missing_specialists_file_means_no_specialists(tmp_path):
@@ -219,19 +230,20 @@ def test_invalid_specialist_config_is_rejected(tmp_path, yaml_text):
 # --- registry ------------------------------------------------------------------------
 
 
-def no_provider(kind, model):
+def no_provider(model):
     raise AssertionError("no specialist should be built")
 
 
 def test_registry_builds_sources_in_configured_order(tmp_path):
+    from tests.fakes import FakeWebSearcher
+
     settings = Settings(
-        llm_provider="anthropic",
         signal_sources="web_search,market_context,exa",
         exa_api_key="k",
         specialists_file=tmp_path / "none.yaml",
     )
 
-    assert [s.name for s in build_signal_sources(settings, no_provider)] == [
+    assert [s.name for s in build_signal_sources(settings, no_provider, FakeWebSearcher)] == [
         "web_search",
         "market_context",
         "exa",
@@ -249,8 +261,8 @@ def test_registry_rejects_unknown_source():
         build_signal_sources(Settings(signal_sources="market_context,telepathy"), no_provider)
 
 
-def test_registry_skips_web_search_unless_the_provider_is_anthropic():
-    settings = Settings(llm_provider="openrouter", signal_sources="market_context,web_search")
+def test_registry_skips_web_search_without_a_searcher():
+    settings = Settings(signal_sources="market_context,web_search")
 
     assert [s.name for s in build_signal_sources(settings, no_provider)] == ["market_context"]
 
@@ -259,36 +271,31 @@ def test_registry_builds_specialists_with_the_factory(tmp_path):
     path = tmp_path / "specialists.yaml"
     path.write_text(
         "- name: semis_analyst\n  description: d\n  system_prompt: p\n"
-        "  provider: anthropic\n  model: claude-sonnet-5-5\n"
+        "  model: openai/gpt-6.2-astra\n"
     )
     requested = []
 
-    def factory(kind, model):
-        requested.append((kind, model))
+    def factory(model):
+        requested.append(model)
         return FakeModelClient({})
 
     settings = Settings(signal_sources="specialists", specialists_file=path)
     [source] = build_signal_sources(settings, factory)
 
     assert source.name == "specialist:semis_analyst"
-    assert requested == [("anthropic", "claude-sonnet-5-5")]
+    assert requested == ["openai/gpt-6.2-astra"]
 
 
 # --- chat model settings -------------------------------------------------------------
 
 
-def test_chat_defaults_to_an_openai_model_through_openrouter():
-    settings = Settings()
-
-    assert settings.chat_provider == "openrouter"
-    assert settings.resolved_chat_model.startswith("openai/")
+def test_chat_defaults_to_an_openai_model_and_can_be_overridden():
+    assert Settings().chat_model.startswith("openai/")
+    assert Settings(chat_model="openai/gpt-6.2-astra").chat_model == "openai/gpt-6.2-astra"
 
 
-def test_chat_model_can_be_overridden():
-    settings = Settings(chat_provider="anthropic", chat_model=None)
-
-    assert settings.resolved_chat_model == "claude-opus-5-5"
-    assert Settings(chat_model="openai/gpt-6.2-astra").resolved_chat_model == "openai/gpt-6.2-astra"
+def test_web_search_is_a_default_news_source():
+    assert "web_search" in Settings().enabled_signal_sources
 
 
 def test_news_tool_definition_is_the_same_for_every_move_so_it_can_be_cached():

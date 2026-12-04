@@ -56,10 +56,8 @@ def call(name: str, arguments: dict, id: str = "c1") -> ToolCall:
     return ToolCall(id, name, arguments)
 
 
-def tool_turn(*calls: ToolCall, server_results=()) -> AssistantTurn:
-    return AssistantTurn(
-        StopReason.TOOL_USE, tool_calls=list(calls), server_tool_results=list(server_results)
-    )
+def tool_turn(*calls: ToolCall) -> AssistantTurn:
+    return AssistantTurn(StopReason.TOOL_USE, tool_calls=list(calls))
 
 
 def submit(*evidence, driver="company", summary="Earnings beat.") -> AssistantTurn:
@@ -125,30 +123,21 @@ def test_offered_tools_are_each_source_tool_plus_submit_findings():
     assert [t.name for t in provider.conversations[0].tools] == ["search_news", "submit_findings"]
 
 
-def test_provider_run_tools_are_skipped_when_the_provider_cannot_run_them():
-    provider = FakeProvider([submit()], supports_server_tools=False)
+def test_web_search_results_become_citable_evidence():
+    from stock_explainer.llm.base import WebSearchResult
+    from tests.fakes import FakeWebSearcher
 
-    agent(provider, [WebSearchSource(max_uses=3)]).explain(CONTEXT)
-
-    assert provider.conversations[0].server_tools == []
-
-
-def test_web_search_results_can_be_cited_by_url_when_supported():
-    block = {"content": [{"url": "https://w/1", "title": "Fed hikes"}]}
+    searcher = FakeWebSearcher([WebSearchResult("https://w/1", "Fed hikes rates", "The Fed...")])
     provider = FakeProvider(
         [
-            AssistantTurn(
-                StopReason.TOOL_USE,
-                tool_calls=[submit(("https://w/1", "macro", 0.8), driver="macro").tool_calls[0]],
-                server_tool_results=[("web_search", block)],
-            )
-        ],
-        supports_server_tools=True,
+            tool_turn(call("search_web", {"query": "Fed November 2026"}, id="w1")),
+            submit(("E1", "macro", 0.8), driver="macro"),
+        ]
     )
 
-    explanation = agent(provider, [WebSearchSource(max_uses=3)]).explain(CONTEXT)
+    explanation = agent(provider, [WebSearchSource(searcher, max_results=3)]).explain(CONTEXT)
 
-    assert provider.conversations[0].server_tools[0]["name"] == "web_search"
+    assert searcher.queries == [("Fed November 2026", 3)]
     assert [e.item.uri for e in explanation.evidence] == ["https://w/1"]
     assert explanation.sources_consulted == ["web_search"]
 
@@ -197,14 +186,6 @@ def test_agent_is_nudged_if_it_stops_without_submitting():
 
     role, nudge = provider.snapshots[1][-1]
     assert role == "user" and "submit_findings" in nudge
-
-
-def test_paused_turn_is_resumed_without_adding_a_message():
-    provider = FakeProvider([AssistantTurn(StopReason.PAUSED), submit()])
-
-    agent(provider, []).explain(CONTEXT)
-
-    assert provider.snapshots[1][-1][0] == "assistant"
 
 
 def test_gives_up_after_max_turns():

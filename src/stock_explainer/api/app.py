@@ -32,11 +32,11 @@ from stock_explainer.api.schemas import (
     usage_report_out,
 )
 from stock_explainer.chat import ChatError, ChatService, ChatSessionNotFoundError, split_focus
-from stock_explainer.config import DEFAULT_MODELS, Settings
+from stock_explainer.config import Settings
 from stock_explainer.domain import Category, Direction, PrimaryDriver
 from stock_explainer.explainer.agent import ExplainerAgent
 from stock_explainer.llm import ModelProvider, build_provider
-from stock_explainer.llm.openrouter import OpenRouterAccount
+from stock_explainer.llm.openrouter import OpenRouterAccount, OpenRouterProvider
 from stock_explainer.prices import (
     PriceService,
     TickerNotFoundError,
@@ -75,37 +75,32 @@ def build_services(settings: Settings) -> Services:
     repository = Repository(settings.database_path)
     prices = PriceService(repository, YFinancePriceProvider())
 
-    def make_provider(kind: str | None = None, model: str | None = None) -> ModelProvider:
-        kind = kind or settings.llm_provider
-        if model is None:
-            model = (
-                settings.resolved_orchestrator_model
-                if kind == settings.llm_provider
-                else DEFAULT_MODELS[kind]
-            )
+    def make_provider(model: str | None = None) -> ModelProvider:
         return build_provider(
-            kind,
-            model,
+            model or settings.orchestrator_model,
             settings.orchestrator_effort,
             openrouter_api_key=settings.openrouter_api_key,
-            anthropic_api_key=settings.anthropic_api_key,
+        )
+
+    def make_web_searcher() -> OpenRouterProvider:
+        return OpenRouterProvider(
+            settings.openrouter_api_key or "", settings.web_search_model, effort="low"
         )
 
     orchestrator = make_provider()
     explainer = ExplainerAgent(
         provider=orchestrator,
         max_turns=settings.max_agent_turns,
-        sources=build_signal_sources(settings, make_provider),
+        sources=build_signal_sources(settings, make_provider, make_web_searcher),
     )
     reports = ReportService(settings, repository, prices, explainer)
-    chat_provider = make_provider(settings.chat_provider, settings.resolved_chat_model)
+    chat_provider = make_provider(settings.chat_model)
     chat = ChatService(settings, chat_provider, repository)
     logger.info(
-        "Orchestrator: %s via %s. Chat: %s via %s. Signal sources: %s",
+        "Via OpenRouter: orchestrator %s, chat %s, web search %s. Signal sources: %s",
         orchestrator.model,
-        orchestrator.name,
         chat_provider.model,
-        chat_provider.name,
+        settings.web_search_model,
         ", ".join(s.name for s in explainer.sources) or "none",
     )
     account = (

@@ -1,7 +1,6 @@
 """In-memory stand-ins for external services (price data, Claude, search APIs)."""
 
 from datetime import date
-from types import SimpleNamespace
 
 from stock_explainer.domain import (
     Category,
@@ -45,7 +44,6 @@ class FakeModelClient:
 
     name = "fake"
     model = "fake-specialist"
-    supports_server_tools = False
 
     def __init__(self, answer: dict, error: Exception | None = None):
         self._answer = answer
@@ -59,45 +57,19 @@ class FakeModelClient:
         return self._answer
 
 
-# --- Anthropic Messages API stand-in ---------------------------------------------------
+class FakeWebSearcher:
+    """Stands in for OpenRouter web search; returns canned results and records queries."""
 
+    def __init__(self, results=None, error: Exception | None = None):
+        self.results = results or []
+        self.error = error
+        self.queries: list[tuple[str, int]] = []
 
-def text(value: str) -> SimpleNamespace:
-    return SimpleNamespace(type="text", text=value)
-
-
-def tool_use(name: str, tool_input: dict, id: str = "toolu_1") -> SimpleNamespace:
-    return SimpleNamespace(type="tool_use", name=name, input=tool_input, id=id)
-
-
-def server_tool_result(tool_name: str, results: list[dict]) -> SimpleNamespace:
-    return SimpleNamespace(type=f"{tool_name}_tool_result", content=results)
-
-
-def response(stop_reason: str, *content) -> SimpleNamespace:
-    return SimpleNamespace(stop_reason=stop_reason, content=list(content))
-
-
-class FakeAnthropic:
-    """Replays scripted responses and records each request's arguments."""
-
-    def __init__(self, responses: list):
-        self._responses = list(responses)
-        self.requests: list[dict] = []
-        self.beta = self
-        self.messages = self
-
-    def queue(self, *responses) -> None:
-        self._responses.extend(responses)
-
-    def with_options(self, **kwargs):
-        return self
-
-    def create(self, **kwargs):
-        self.requests.append({**kwargs, "messages": list(kwargs["messages"])})
-        if not self._responses:
-            raise AssertionError("FakeAnthropic ran out of scripted responses")
-        return self._responses.pop(0)
+    def search_web(self, query: str, max_results: int):
+        self.queries.append((query, max_results))
+        if self.error:
+            raise self.error
+        return self.results[:max_results]
 
 
 class FakeExplainer:
@@ -123,12 +95,11 @@ class FakeExplainer:
 
 
 class FakeConversation:
-    def __init__(self, provider: "FakeProvider", system, messages, tools, server_tools):
+    def __init__(self, provider: "FakeProvider", system, messages, tools):
         self.provider = provider
         self.system = system
         self.messages: list = list(messages)
         self.tools = tools
-        self.server_tools = server_tools
 
     def step(self):
         self.provider.snapshots.append(list(self.messages))
@@ -151,17 +122,16 @@ class FakeProvider:
     name = "fake"
     model = "fake-model"
 
-    def __init__(self, turns=(), supports_server_tools: bool = False):
+    def __init__(self, turns=()):
         self.turns = list(turns)
-        self.supports_server_tools = supports_server_tools
         self.conversations: list[FakeConversation] = []
         self.snapshots: list[list] = []
 
     def queue(self, *turns) -> None:
         self.turns.extend(turns)
 
-    def start(self, system, messages, tools, server_tools=None):
-        conversation = FakeConversation(self, system, messages, tools, server_tools or [])
+    def start(self, system, messages, tools):
+        conversation = FakeConversation(self, system, messages, tools)
         self.conversations.append(conversation)
         return conversation
 

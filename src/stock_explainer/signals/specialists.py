@@ -69,7 +69,6 @@ class SpecialistConfig:
     name: str
     description: str
     system_prompt: str
-    provider: str | None = None  # None: same provider as the orchestrator
     model: str | None = None  # None: same model as the orchestrator
     sectors: list[str] = field(default_factory=list)
     tickers: list[str] = field(default_factory=list)
@@ -193,7 +192,6 @@ def load_specialist_configs(path: Path) -> list[SpecialistConfig]:
                 name=name,
                 description=entry["description"],
                 system_prompt=prompt,
-                provider=entry.get("provider"),
                 model=entry.get("model"),
                 sectors=list(applies_to.get("sectors", [])),
                 tickers=[t.upper() for t in applies_to.get("tickers", [])],
@@ -202,15 +200,15 @@ def load_specialist_configs(path: Path) -> list[SpecialistConfig]:
     return configs
 
 
-ProviderFactory = Callable[[str | None, str | None], ModelProvider]
+ProviderFactory = Callable[[str | None], ModelProvider]
 
 
 def build_specialist_sources(
     path: Path, timeout_seconds: float, make_provider: ProviderFactory
 ) -> list[SpecialistSource]:
-    """`make_provider(provider, model)` builds a model provider; None means "same as the
+    """`make_provider(model)` builds a model provider; a None model means "same as the
     orchestrator"."""
     return [
-        SpecialistSource(config, make_provider(config.provider, config.model), timeout_seconds)
+        SpecialistSource(config, make_provider(config.model), timeout_seconds)
         for config in load_specialist_configs(path)
     ]

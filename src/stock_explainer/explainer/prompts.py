@@ -28,8 +28,7 @@ the company.
 - Run several specific searches rather than one broad one.
 - Specialist tools give informed opinions, not facts. Never rank a specialist's opinion \
 above a primary source that says the same thing.
-- Only cite evidence you were actually given: use its id (E1, E2, ...) or, for web search \
-results, the exact URL.
+- Only cite evidence you were actually given, by its id (E1, E2, ...).
 - relevance_score is 0 to 1: how much this evidence explains the size and direction of the \
 move. Include evidence that rules a cause out only if it helps the reader.
 - If nothing convincing turns up, say so and use primary_driver "unclear". Do not guess.
@@ -55,7 +54,7 @@ SUBMIT_FINDINGS_TOOL = ToolSpec(
                     "properties": {
                         "ref": {
                             "type": "string",
-                            "description": "Evidence id (e.g. E3) or a web search result's URL.",
+                            "description": "Evidence id, e.g. E3.",
                         },
                         "category": {"type": "string", "enum": ["company", "industry", "macro"]},
                         "relevance_score": {"type": "number", "description": "0 to 1."},

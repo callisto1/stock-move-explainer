@@ -29,28 +29,11 @@ class ProviderConfigError(ValueError):
     pass
 
 
-def build_provider(
-    kind: str,
-    model: str,
-    effort: str,
-    openrouter_api_key: str | None = None,
-    anthropic_api_key: str | None = None,
-) -> ModelProvider:
-    if kind == "openrouter":
-        from stock_explainer.llm.openrouter import OpenRouterProvider
+def build_provider(model: str, effort: str, openrouter_api_key: str | None) -> ModelProvider:
+    """OpenRouter is the only adapter today; another provider is one module implementing
+    `ModelProvider` plus a choice here."""
+    from stock_explainer.llm.openrouter import OpenRouterProvider
 
-        if not openrouter_api_key:
-            raise ProviderConfigError("OPENROUTER_API_KEY is required for the openrouter provider")
-        return OpenRouterProvider(openrouter_api_key, model, effort)
-    if kind == "anthropic":
-        import anthropic
-
-        from stock_explainer.llm.anthropic import AnthropicProvider
-
-        client = (
-            anthropic.Anthropic(api_key=anthropic_api_key)
-            if anthropic_api_key
-            else anthropic.Anthropic()
-        )
-        return AnthropicProvider(client, model, effort)
-    raise ProviderConfigError(f"Unknown model provider '{kind}'")
+    if not openrouter_api_key:
+        raise ProviderConfigError("OPENROUTER_API_KEY is required")
+    return OpenRouterProvider(openrouter_api_key, model, effort)

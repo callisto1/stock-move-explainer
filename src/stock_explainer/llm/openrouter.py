@@ -17,6 +17,7 @@ from stock_explainer.llm.base import (
     ToolCall,
     ToolResult,
     ToolSpec,
+    WebSearchResult,
 )
 from stock_explainer.llm.usage import Usage, record_usage
 
@@ -26,6 +27,7 @@ APP_TITLE = "Stock Move Explainer"
 # this, so a lower cap lets parallel agents run on a small balance.
 MAX_OUTPUT_TOKENS = 8000
 MAX_ATTEMPTS = 4
+WEB_SNIPPET_CHARACTERS = 600
 BACKOFF_BASE_SECONDS = 2.0
 MAX_BACKOFF_SECONDS = 30.0
 RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 524, 529}
@@ -103,7 +105,6 @@ class OpenRouterConversation:
 
 class OpenRouterProvider:
     name = "openrouter"
-    supports_server_tools = False
 
     def __init__(
         self,
@@ -120,9 +121,7 @@ class OpenRouterProvider:
         self._http = http_client or httpx.Client(timeout=timeout_seconds)
         self._sleep = sleep
 
-    def start(self, system, messages, tools, server_tools=None) -> OpenRouterConversation:
-        if server_tools:
-            raise ValueError("OpenRouter does not run provider-side tools")
+    def start(self, system, messages, tools) -> OpenRouterConversation:
         history = [{"role": "system", "content": system}] + [
             {"role": role, "content": text} for role, text in messages
         ]
@@ -184,6 +183,46 @@ class OpenRouterProvider:
                 raise ModelError(f"OpenRouter returned HTTP {response.status_code}: {message}")
             self._sleep(_backoff(attempt, response.headers.get("Retry-After")))
         raise AssertionError("unreachable")
+
+    def search_web(self, query: str, max_results: int) -> list[WebSearchResult]:
+        """One web search through OpenRouter's built-in web search tool, returning the cited
+        pages. Limits keep it cheap (about a cent): one search, Exa results, short snippets;
+        without them a model searches repeatedly and reads whole pages."""
+        data = self.post(
+            {
+                "max_tokens": 1500,
+                "reasoning": {"effort": "low"},
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": f"Search the web once for: {query}\n"
+                        "Then list each result's title. Do not search more than once.",
+                    }
+                ],
+                "tools": [
+                    {
+                        "type": "openrouter:web_search",
+                        "parameters": {
+                            "engine": "exa",
+                            "max_results": max_results,
+                            "max_total_results": max_results,
+                            "max_characters": WEB_SNIPPET_CHARACTERS,
+                        },
+                    }
+                ],
+            }
+        )
+        results: dict[str, WebSearchResult] = {}
+        for annotation in data["choices"][0]["message"].get("annotations") or []:
+            citation = annotation.get("url_citation") or {}
+            url = citation.get("url")
+            if annotation.get("type") == "url_citation" and url and url not in results:
+                results[url] = WebSearchResult(
+                    url=url,
+                    title=citation.get("title") or url,
+                    snippet=citation.get("content") or None,
+                )
+        return list(results.values())
 
     def complete_json(self, system, user, schema, timeout_seconds) -> dict[str, Any]:
         data = self.post(

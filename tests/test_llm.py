@@ -6,9 +6,7 @@ import httpx
 import pytest
 
 from stock_explainer.llm import ModelError, StopReason, ToolResult, ToolSpec, build_provider
-from stock_explainer.llm.anthropic import AnthropicProvider
 from stock_explainer.llm.openrouter import OPENROUTER_URL, OpenRouterProvider
-from tests.fakes import FakeAnthropic, response, server_tool_result, text, tool_use
 
 SEARCH = ToolSpec(
     "search_news",
@@ -141,11 +139,6 @@ def test_openrouter_error_body_with_200_is_a_model_error():
         openrouter(stub).start("s", [("user", "u")], []).step()
 
 
-def test_openrouter_rejects_provider_run_tools():
-    with pytest.raises(ValueError):
-        openrouter(OpenRouterStub()).start("s", [("user", "u")], [], server_tools=[{"name": "x"}])
-
-
 def test_openrouter_complete_json_requests_a_strict_schema():
     stub = OpenRouterStub(completion({"role": "assistant", "content": '{"a": 1}'}, "stop"))
     schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
@@ -178,87 +171,12 @@ def test_openrouter_complete_json_accepts_a_fenced_block():
     assert openrouter(stub).complete_json("s", "u", {}, timeout_seconds=5) == {"a": 1}
 
 
-# --- Anthropic -------------------------------------------------------------------------
-
-
-def test_anthropic_tool_loop_round_trip():
-    client = FakeAnthropic(
-        [
-            response(
-                "tool_use",
-                text("Searching."),
-                tool_use("search_news", {"query": "nvda"}, id="t1"),
-                server_tool_result("web_search", [{"url": "https://w"}]),
-            ),
-            response("end_turn", text("Done.")),
-        ]
-    )
-    provider = AnthropicProvider(client, "claude-opus-5-5", effort="low")
-    conversation = provider.start(
-        "sys",
-        [("user", "Why?")],
-        [SEARCH],
-        server_tools=[{"type": "web_search_20260209", "name": "web_search"}],
-    )
-
-    first = conversation.step()
-    conversation.add_tool_results([ToolResult("t1", "oops", is_error=True)])
-    second = conversation.step()
-
-    assert first.stop is StopReason.TOOL_USE and first.text == "Searching."
-    assert [(c.id, c.arguments) for c in first.tool_calls] == [("t1", {"query": "nvda"})]
-    assert [name for name, _ in first.server_tool_results] == ["web_search"]
-    assert second.stop is StopReason.END
-
-    request = client.requests[0]
-    assert request["tools"][0] == {
-        "name": "search_news",
-        "description": "Search news.",
-        "input_schema": SEARCH.parameters,
-        "strict": True,
-    }
-    assert request["tools"][1]["name"] == "web_search"
-    assert request["output_config"] == {"effort": "low"}
-    assert request["fallbacks"] == "default"
-    tool_results = client.requests[1]["messages"][-1]["content"]
-    assert tool_results == [
-        {"type": "tool_result", "tool_use_id": "t1", "content": "oops", "is_error": True}
-    ]
-
-
-@pytest.mark.parametrize(
-    ("reason", "stop"),
-    [
-        ("pause_turn", StopReason.PAUSED),
-        ("refusal", StopReason.REFUSAL),
-        ("max_tokens", StopReason.TRUNCATED),
-    ],
-)
-def test_anthropic_stop_reasons(reason, stop):
-    client = FakeAnthropic([response(reason, text(""))])
-
-    turn = AnthropicProvider(client, "m").start("s", [("user", "u")], []).step()
-
-    assert turn.stop is stop
-
-
-def test_anthropic_complete_json():
-    client = FakeAnthropic([response("end_turn", text('{"a": 1}'))])
-
-    assert AnthropicProvider(client, "m").complete_json("s", "u", {}, timeout_seconds=5) == {"a": 1}
-
-
 # --- factory ---------------------------------------------------------------------------
 
 
 def test_openrouter_provider_needs_a_key():
     with pytest.raises(ValueError, match="OPENROUTER_API_KEY"):
-        build_provider("openrouter", "m", "low")
-
-
-def test_unknown_provider_is_rejected():
-    with pytest.raises(ValueError, match="Unknown model provider"):
-        build_provider("carrier-pigeon", "m", "low")
+        build_provider("m", "low", openrouter_api_key=None)
 
 
 # --- OpenRouter retries ----------------------------------------------------------------
@@ -387,40 +305,68 @@ def test_openrouter_turns_on_prompt_caching_for_claude_models_only():
     assert "cache_control" not in gpt_stub.requests[0]["body"]  # OpenAI caches automatically
 
 
-def test_anthropic_records_usage_and_turns_on_caching():
-    from types import SimpleNamespace
-
-    from stock_explainer.llm.usage import metering
-
-    reply = response("end_turn", text("ok"))
-    reply.usage = SimpleNamespace(
-        input_tokens=300,
-        output_tokens=40,
-        cache_read_input_tokens=900,
-        cache_creation_input_tokens=0,
-    )
-    client = FakeAnthropic([reply])
-
-    with metering() as meter:
-        AnthropicProvider(client, "m").start("s", [("user", "u")], []).step()
-
-    assert client.requests[0]["cache_control"] == {"type": "ephemeral"}
-    # Anthropic reports uncached input separately; totals include the cached part.
-    assert (meter.total.input_tokens, meter.total.cached_input_tokens) == (1200, 900)
-    assert meter.total.cost_usd is None  # the Messages API does not report cost
-
-
-def test_providers_label_recorded_calls_with_their_model():
+def test_openrouter_labels_recorded_calls_with_its_model():
     from stock_explainer.llm.usage import metering
 
     stub = OpenRouterStub(completion({"role": "assistant", "content": "ok"}, "stop"))
-    client = FakeAnthropic([response("end_turn", text("ok"))])
 
     with metering() as meter:
         openrouter(stub).start("s", [("user", "u")], []).step()
-        AnthropicProvider(client, "claude-opus-5-5").start("s", [("user", "u")], []).step()
 
     assert [(c.provider, c.model) for c in meter.calls] == [
-        ("openrouter", "anthropic/claude-opus-5.5"),
-        ("anthropic", "claude-opus-5-5"),
+        ("openrouter", "anthropic/claude-opus-5.5")
     ]
+
+
+# --- web search ------------------------------------------------------------------------
+
+
+def test_search_web_uses_the_openrouter_tool_with_tight_limits_and_returns_citations():
+    def citation(url, title, content):
+        return {
+            "type": "url_citation",
+            "url_citation": {
+                "url": url,
+                "title": title,
+                "content": content,
+                "start_index": 0,
+                "end_index": 5,
+            },
+        }
+
+    message = {
+        "role": "assistant",
+        "content": "- A\n- B",
+        "annotations": [
+            citation("https://a", "Nvidia probe", "SEC staff..."),
+            citation("https://b", "", None),
+            citation("https://a", "Nvidia probe", "duplicate"),
+        ],
+    }
+    stub = OpenRouterStub(completion(message, "stop"))
+
+    results = openrouter(stub).search_web("Nvidia November 20 2026", max_results=4)
+
+    assert [(r.url, r.title, r.snippet) for r in results] == [
+        ("https://a", "Nvidia probe", "SEC staff..."),
+        ("https://b", "https://b", None),
+    ]
+    body = stub.requests[0]["body"]
+    assert "Nvidia November 20 2026" in body["messages"][0]["content"]
+    assert body["tools"] == [
+        {
+            "type": "openrouter:web_search",
+            "parameters": {
+                "engine": "exa",
+                "max_results": 4,
+                "max_total_results": 4,
+                "max_characters": 600,
+            },
+        }
+    ]
+
+
+def test_search_web_without_citations_returns_nothing():
+    stub = OpenRouterStub(completion({"role": "assistant", "content": "Nothing found."}, "stop"))
+
+    assert openrouter(stub).search_web("q", max_results=3) == []

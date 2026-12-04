@@ -6,14 +6,10 @@ from typing import Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-DEFAULT_MODELS = {
-    "openrouter": "anthropic/claude-opus-5.5",
-    "anthropic": "claude-opus-5-5",
-}
-DEFAULT_CHAT_MODELS = {
-    "openrouter": "openai/gpt-6.2-sol",
-    "anthropic": "claude-opus-5-5",
-}
+# OpenRouter model ids. Every model call goes through OpenRouter.
+DEFAULT_ORCHESTRATOR_MODEL = "anthropic/claude-opus-5.5"
+DEFAULT_CHAT_MODEL = "openai/gpt-6.2-sol"
+DEFAULT_WEB_SEARCH_MODEL = "openai/gpt-6.2-sol"
 
 
 class Settings(BaseSettings):
@@ -35,37 +31,25 @@ class Settings(BaseSettings):
 
     database_path: Path = Path("data/stock_explainer.db")
 
-    # Which model provider runs the orchestrator, chat and (by default) the specialists.
-    llm_provider: Literal["openrouter", "anthropic"] = "openrouter"
     # Keys are read here (not only from the process environment) so a `.env` file works.
     openrouter_api_key: str | None = None
-    anthropic_api_key: str | None = None
-    # Model id in the provider's own naming; empty means the provider default below.
-    orchestrator_model: str | None = None
+    # The model that investigates moves (and, by default, the specialists).
+    orchestrator_model: str = DEFAULT_ORCHESTRATOR_MODEL
     orchestrator_effort: Literal["low", "medium", "high"] = "medium"
-    # The chat endpoint has its own provider and model (an OpenAI model via OpenRouter by
-    # default), separate from the orchestrator that investigates moves.
-    chat_provider: Literal["openrouter", "anthropic"] = "openrouter"
-    chat_model: str | None = None
+    # Chat has its own model, separate from the orchestrator.
+    chat_model: str = DEFAULT_CHAT_MODEL
     max_agent_turns: int = Field(default=12, gt=0)
 
     # Comma-separated, in the order they are offered to the agent.
-    # `web_search` (Anthropic's server-side search) only works with LLM_PROVIDER=anthropic.
-    signal_sources: str = "market_context,exa,specialists"
+    signal_sources: str = "market_context,exa,web_search,specialists"
     specialists_file: Path | None = Path("specialists.yaml")
     specialist_timeout_seconds: float = Field(default=90.0, gt=0)
 
     exa_api_key: str | None = None
     exa_results_per_query: int = Field(default=6, gt=0, le=25)
-    web_search_max_uses: int = Field(default=5, gt=0)
-
-    @property
-    def resolved_orchestrator_model(self) -> str:
-        return self.orchestrator_model or DEFAULT_MODELS[self.llm_provider]
-
-    @property
-    def resolved_chat_model(self) -> str:
-        return self.chat_model or DEFAULT_CHAT_MODELS[self.chat_provider]
+    # OpenRouter web search: the (small) model that runs each search, and results per search.
+    web_search_model: str = DEFAULT_WEB_SEARCH_MODEL
+    web_search_max_results: int = Field(default=5, gt=0, le=25)
 
     @property
     def enabled_signal_sources(self) -> list[str]:

@@ -19,30 +19,19 @@ from stock_explainer.domain import EvidenceItem, MoveContext
 from stock_explainer.llm import ToolSpec
 
 ToolHandler = Callable[[dict[str, Any]], list[EvidenceItem]]
-ServerResultParser = Callable[[Any], list[EvidenceItem]]
 
 
 @dataclass(frozen=True)
 class AgentTool:
-    """A tool offered to the agent.
+    """A tool offered to the agent: its definition, and the handler we run when the model
+    calls it. The handler returns the evidence it found."""
 
-    Client-side tools have a `spec` and a `handler` that we run. Provider-run tools (like
-    Anthropic's web search) have a `server_definition` instead, only work with providers that
-    support them, and use `parse_server_result` to turn their results into evidence.
-    """
-
-    spec: ToolSpec | None = None
-    handler: ToolHandler | None = None
-    server_definition: dict[str, Any] | None = None
-    parse_server_result: ServerResultParser | None = None
+    spec: ToolSpec
+    handler: ToolHandler
 
     @property
     def name(self) -> str:
-        if self.spec is not None:
-            return self.spec.name
-        if self.server_definition is not None:
-            return self.server_definition["name"]
-        raise ValueError("AgentTool needs a spec or a server_definition")
+        return self.spec.name
 
 
 class SignalSource:

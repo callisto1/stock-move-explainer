@@ -202,8 +202,8 @@ def test_chat_calls_go_into_the_ledger_even_when_the_answer_fails(repo):
     from stock_explainer.llm.usage import Usage, record_usage
 
     class MeteredProvider(FakeProvider):
-        def start(self, system, messages, tools, server_tools=None):
-            conversation = super().start(system, messages, tools, server_tools)
+        def start(self, system, messages, tools):
+            conversation = super().start(system, messages, tools)
             original = conversation.step
 
             def step():

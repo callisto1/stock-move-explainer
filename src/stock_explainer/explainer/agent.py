@@ -53,17 +53,13 @@ class ExplainerAgent:
         conversation = self._provider.start(
             system=SYSTEM_PROMPT,
             messages=[("user", move_brief(context, pushed, list(tools)))],
-            tools=[tool.spec for _, tool in tools.values() if tool.spec] + [SUBMIT_FINDINGS_TOOL],
-            server_tools=[
-                tool.server_definition for _, tool in tools.values() if tool.server_definition
-            ],
+            tools=[tool.spec for _, tool in tools.values()] + [SUBMIT_FINDINGS_TOOL],
         )
 
         for _ in range(self._max_turns):
             turn = conversation.step()
             if turn.stop is StopReason.REFUSAL:
                 raise ExplanationError("The model declined to investigate this move")
-            self._register_server_results(turn.server_tool_results, tools, ledger, consulted)
 
             submission = next(
                 (c for c in turn.tool_calls if c.name == SUBMIT_FINDINGS_TOOL.name), None
@@ -82,8 +78,6 @@ class ExplainerAgent:
                     ]
                 )
                 continue
-            if turn.stop is StopReason.PAUSED:
-                continue  # a provider-run tool is still working
             if not turn.tool_calls:
                 conversation.add_user_message(NUDGE)
                 continue
@@ -94,32 +88,11 @@ class ExplainerAgent:
         raise ExplanationError(f"The agent did not submit findings within {self._max_turns} turns")
 
     def _available_tools(self, context: MoveContext) -> dict[str, tuple[str, AgentTool]]:
-        tools: dict[str, tuple[str, AgentTool]] = {}
-        for source in self._sources:
-            for tool in source.tools(context):
-                if tool.server_definition and not self._provider.supports_server_tools:
-                    logger.warning(
-                        "Provider %s cannot run %s; skipping", self._provider.name, tool.name
-                    )
-                    continue
-                tools[tool.name] = (source.name, tool)
-        return tools
-
-    @staticmethod
-    def _register_server_results(
-        results: list[tuple[str, Any]],
-        tools: dict[str, tuple[str, AgentTool]],
-        ledger: EvidenceLedger,
-        consulted: list[str],
-    ) -> None:
-        for tool_name, block in results:
-            source_name, tool = tools.get(tool_name, (None, None))
-            if tool is None or tool.parse_server_result is None:
-                continue
-            items = tool.parse_server_result(block)
-            if items:
-                ledger.register(items)
-                _note(consulted, source_name)
+        return {
+            tool.name: (source.name, tool)
+            for source in self._sources
+            for tool in source.tools(context)
+        }
 
     @staticmethod
     def _run_tool(
@@ -129,7 +102,7 @@ class ExplainerAgent:
         consulted: list[str],
     ) -> ToolResult:
         entry = tools.get(call.name)
-        if entry is None or entry[1].handler is None:
+        if entry is None:
             return ToolResult(call.id, f"Unknown tool '{call.name}'", is_error=True)
         source_name, tool = entry
         try:
