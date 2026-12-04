@@ -16,6 +16,7 @@ flowchart TB
         reports["ReportService<br/>detect, select, claim, explain"]
         chat["ChatService<br/>retrieval + one model call"]
         prices["PriceService<br/>range-aware price cache"]
+        usage["UsageService<br/>call ledger + account balance"]
     end
 
     agent["ExplainerAgent + EvidenceLedger<br/>tool loop, citation check, ranking"]
@@ -27,12 +28,11 @@ flowchart TB
             market["market_context (pushed)"]
             exa["Exa news (search_news)"]
             spec["Specialists (consult_*)"]
-            web["Web search (Anthropic only)"]
+            web["Web search (search_web)"]
         end
-        subgraph providers["Model providers"]
+        subgraph providers["Model provider"]
             direction TB
-            orouter["OpenRouter (default)"]
-            anth["Anthropic"]
+            orouter["OpenRouterProvider<br/>chat completions, web search, retries"]
         end
     end
 
@@ -43,19 +43,22 @@ flowchart TB
         direction LR
         yf["yfinance"]
         exaapi["Exa API"]
-        orapi["OpenRouter API"]
-        anthapi["Anthropic API"]
+        orapi["OpenRouter API<br/>Claude, OpenAI and other models"]
     end
 
     client --> api
     api --> reports
     api --> chat
+    api --> usage
     reports --> prices
     reports -->|one move at a time| agent
     agent --> signals
     agent --> providers
     chat -->|chat model, OpenAI by default| providers
     spec -.->|complete_json| providers
+    web -.->|search_web| providers
+    usage --> repo
+    usage -.->|balance| orapi
     reports --> repo
     chat --> repo
     prices --> repo
@@ -63,34 +66,36 @@ flowchart TB
     prices --> yf
     exa --> exaapi
     orouter --> orapi
-    anth --> anthapi
 ```
 
 | Component | Owns | Talks to |
 |---|---|---|
-| **Web UI** (`web/`) | One static page (HTML, CSS, JavaScript; no build step) served at `/`. Lists stored tickers (`GET /tickers`), fetches new ones (`GET /tickers/{ticker}`) and chats (`POST /chat`). Model output is HTML-escaped before display and only `http(s)` links are clickable. | HTTP API |
+| **Web UI** (`web/`) | One static page (HTML, CSS, JavaScript; no build step) served at `/`. Lists stored tickers (`GET /tickers`); fetches a ticker with `POST /tickers/{ticker}/investigate` and polls `GET /tickers/{ticker}/moves` while investigations run; chats (`POST /chat`) with saved history (`/chat/sessions`); shows spend (`GET /usage`). Model output is HTML-escaped before display and only `http(s)` links are clickable. | HTTP API |
 | **HTTP API** (`api/`) | Routes, parameter validation, the window (`lookback_days` or `start`/`end`), filters, the response models and the `{"error": …}` envelope. No business logic. | `ReportService`, `ChatService` |
 | **ReportService** (`reports.py`) | Three entry points: `build_report` investigates within the request (`GET /tickers/{ticker}`), `start_investigation` hands the same work to a background thread pool and returns at once (`POST /investigate`), and `stored_report` reads the database only (`GET /moves`). It tracks which moves are being investigated, so clients can show progress. One ticker report: fetch prices, detect moves, record them with market and sector context, choose which moves to explain, reserve them, run the agent for each in a thread pool, store results. | `PriceService`, `detect_moves`, `ExplainerAgent`, `Repository` |
 | **PriceService** (`prices.py`) | Daily bars and company profiles. Keeps one contiguous cached date range per ticker, fetches only the missing edges (with a week of overlap), refetches everything if the provider re-based adjusted prices, and always refetches today's bar. | yfinance, `Repository` |
 | **detect_moves** (`movements.py`) | The definition of a major move: close-to-close change of at least `MOVE_THRESHOLD_PCT`. Pure function. | none |
 | **ExplainerAgent** (`explainer/agent.py`) | Investigating one move: collects pushed evidence, offers the sources' tools to the model, runs the tool loop, validates `submit_findings`. | Signal sources, `ModelProvider`, ledger |
 | **EvidenceLedger / rank_findings** (`explainer/ledger.py`) | The trust boundary. Gives every piece of evidence the agent sees an id (`E1`, `E2`, …), resolves the agent's citations against it, drops anything it never saw, ranks by score, caps at 10. | none |
-| **Signal sources** (`signals/`) | Everything that can explain a move. Each one either pushes evidence before the agent starts (`collect`) or offers tools during the run (`tools`). All of them produce `EvidenceItem`s. | Exa, model providers |
-| **Model providers** (`llm/`) | A provider-neutral conversation: start with system prompt, messages and tools, then `step()`, `add_tool_results()`, `add_user_message()`. Each adapter keeps the history in its own wire format and maps stop reasons. | OpenRouter, Anthropic |
-| **ChatService** (`chat.py`, `chat_context.py`) | Questions about stored data, answered with one model call on its own model (`CHAT_PROVIDER`, `CHAT_MODEL`; an OpenAI model through OpenRouter by default). Retrieval happens in code: the focused or mentioned tickers' stored moves and top evidence, or a full-text search when no ticker is named. Evidence is labelled `C1`, `C2`, … and the model cites labels through `submit_answer`; code maps them back to stored evidence. Never starts an investigation. | `Repository`, `ModelProvider` |
+| **Signal sources** (`signals/`) | Everything that can explain a move. Each one either pushes evidence before the agent starts (`collect`) or offers tools during the run (`tools`). All of them produce `EvidenceItem`s. Today: `market_context` (pushed), `search_news` (Exa), `search_web` (OpenRouter web search), `consult_<name>` (specialist models). | Exa, OpenRouter |
+| **Model provider** (`llm/`) | A provider-neutral interface (`ModelProvider`, `Conversation`: start with system prompt, messages and tools, then `step()`, `add_tool_results()`, `add_user_message()`; `complete_json()` for one-shot answers). `OpenRouterProvider` is the one implementation: OpenAI-compatible chat completions, prompt caching for Claude models, retries with backoff, `search_web()`, and usage recording for every call. | OpenRouter |
+| **ChatService** (`chat.py`, `chat_context.py`) | Questions about stored data, answered with one model call on its own model (`CHAT_MODEL`, an OpenAI model by default). Retrieval happens in code: the focused or mentioned tickers' stored moves and top evidence, or a full-text search when no ticker is named. Evidence is labelled `C1`, `C2`, … and the model cites labels through `submit_answer`; code maps them back to stored evidence. Never starts an investigation. | `Repository`, `ModelProvider` |
+| **UsageService** (`usage_report.py`) | The usage report: totals and breakdowns from the `model_calls` ledger, plus the OpenRouter account balance (`OpenRouterAccount`, cached for a minute). | `Repository`, OpenRouter |
 | **Repository** (`storage.py`) | All SQL. Opens a short-lived connection per operation, so one instance is safe across FastAPI's worker threads. Migrates older databases on start. | SQLite |
 | **Settings** (`config.py`) | Every tunable value, read from environment variables or `.env`. The move threshold lives here on purpose, not in the API. | none |
 
 ### Wiring
 
 `api/app.py:build_services` builds everything once at start-up: the repository, the price
-service, one orchestrator provider, one chat provider, the signal sources (specialists get
-their own providers through a factory), the agent, the report service and the chat service,
-and logs which model each role uses. Tests build the same objects with fakes
+service, the orchestrator and chat providers, the signal sources (specialists get their own
+providers through a factory; web search gets its own small model), the agent, the report,
+chat and usage services, and logs which model each role uses. Tests build the same objects with fakes
 (`tests/fakes.py`), which is why no test needs a network or a key.
 
-`GET /tickers` (no symbol) is the one read-only endpoint: a summary of every stored ticker
-from a single SQL query. It never fetches prices or runs the agent.
+Read-only endpoints never fetch prices or call a model: `GET /tickers` (a summary of every
+stored ticker), `GET /tickers/{ticker}/moves`, `GET /chat/sessions[/{id}]` and `GET /usage`
+(which also reads the cached OpenRouter balance). Only `GET /tickers/{ticker}`,
+`POST /investigate`, `POST /refresh` and `POST /chat` can spend money.
 
 ## Extension points
 
@@ -106,8 +111,6 @@ classDiagram
     class AgentTool {
         +spec: ToolSpec
         +handler(arguments) list~EvidenceItem~
-        +server_definition: dict
-        +parse_server_result(block) list~EvidenceItem~
     }
     class EvidenceItem {
         +source_type: news | market_data | document | model_analysis
@@ -121,7 +124,7 @@ classDiagram
     SignalSource <|-- MarketContextSource : pushed
     SignalSource <|-- ExaNewsSource : search_news
     SignalSource <|-- SpecialistSource : consult_name
-    SignalSource <|-- WebSearchSource : provider-run
+    SignalSource <|-- WebSearchSource : search_web
     SignalSource <|-- DocumentStoreSource : future, e.g. PDFs in a bucket
     SignalSource ..> AgentTool : offers
     AgentTool ..> EvidenceItem : returns
@@ -129,30 +132,33 @@ classDiagram
 ```
 
 A source can push evidence (cheap, always relevant, like the market comparison) or offer tools
-(query-driven, like news search), or both. A tool is either run by us (`spec` and `handler`) or
-run by the model provider (`server_definition`, such as Anthropic's web search), in which case
-`parse_server_result` turns its result blocks into evidence. The agent skips provider-run tools
-when the provider cannot run them.
+(query-driven, like news search), or both. A tool is a definition plus a handler that returns
+evidence; the agent registers whatever comes back in the ledger and shows it to the model with
+ids. The two news tools complement each other: `search_news` (Exa) filters by publish date;
+`search_web` (one small OpenRouter request using its web search tool, limited to one search
+and five results, about $0.01) covers the wider web but has no date filter.
 
 Adding a source means writing the class, adding a branch in `signals/registry.py` and adding
 its name to `SIGNAL_SOURCES`. Nothing downstream changes, because ranking, storage and the API
 only see `EvidenceItem`s.
 
-### Model providers
+### Model provider
 
-The agent and chat only use `ModelProvider.start()` and the `Conversation` it returns:
+The agent, chat and specialists only use `ModelProvider` and the `Conversation` it returns.
+`OpenRouterProvider` maps them onto OpenRouter's OpenAI-compatible chat completions:
 
-| Neutral type | OpenRouter (chat completions) | Anthropic (Messages API) |
-|---|---|---|
-| `ToolSpec` | `{"type": "function", "function": {…}}` | `{"name", "description", "input_schema", "strict": true}` |
-| `StopReason.TOOL_USE` | `finish_reason: "tool_calls"` | `stop_reason: "tool_use"` |
-| `StopReason.PAUSED` | (not used) | `pause_turn` (server tool still running) |
-| `ToolResult(is_error=True)` | `{"role": "tool", "content": "ERROR: …"}` | `{"type": "tool_result", "is_error": true}` |
-| Replayed history | assistant message as returned (keeps `reasoning_details`) | `response.content` as returned (keeps thinking blocks) |
-| Failures | retries 408/429/5xx and 402 "in-flight" with backoff | SDK retries; refusal fallback with `fallbacks: "default"` |
+| Neutral type | OpenRouter |
+|---|---|
+| `ToolSpec` | `{"type": "function", "function": {"name", "description", "parameters"}}` |
+| `StopReason.TOOL_USE` / `END` / `TRUNCATED` / `REFUSAL` | `finish_reason` `tool_calls` / `stop` / `length` / `content_filter` |
+| `ToolResult(is_error=True)` | `{"role": "tool", "content": "ERROR: …"}` |
+| Replayed history | the assistant message exactly as returned (keeps `reasoning_details`) |
+| Usage | `usage.prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`, `cost` |
+| Failures | 408, 429, 5xx and 402 "in-flight" retried up to 4 times with backoff, honouring `Retry-After` |
 
-Specialists use the same interface through `complete_json()`, and each one can name its own
-provider and model in `specialists.yaml`.
+Every model is addressed by its OpenRouter id (`ORCHESTRATOR_MODEL`, `CHAT_MODEL`,
+`WEB_SEARCH_MODEL`, a specialist's `model`). Another provider would be one module implementing
+`ModelProvider` plus a choice in `build_provider`; nothing else would change.
 
 ## Data model
 
@@ -246,9 +252,11 @@ erDiagram
         TEXT at
         TEXT kind
         TEXT ticker
+        TEXT provider
         TEXT model
         INTEGER input_tokens
         INTEGER cached_input_tokens
+        INTEGER cache_write_tokens
         INTEGER output_tokens
         REAL cost_usd
     }
@@ -334,12 +342,15 @@ sequenceDiagram
         RS->>AG: explain(move context)
         AG->>SRC: collect()
         SRC-->>AG: market_context evidence (ids E1…)
-        AG->>LLM: brief + tools (search_news, consult_*, submit_findings)
+        AG->>LLM: brief + tools (search_news, search_web, consult_*, submit_findings)
         loop until submit_findings or MAX_AGENT_TURNS
             LLM-->>AG: tool calls
             alt search_news
                 AG->>EXA: search(query, date range)
                 EXA-->>AG: articles, registered as evidence
+            else search_web
+                AG->>LLM: one web search request (small model)
+                LLM-->>AG: cited pages, registered as evidence
             else consult_<specialist>
                 AG->>LLM: specialist prompt (complete_json)
                 LLM-->>AG: assessment, as model_analysis evidence
@@ -355,17 +366,19 @@ sequenceDiagram
             AG-->>RS: error
             RS->>DB: mark_failed (failed_attempts + 1)
         end
+        RS->>DB: record_model_calls (every call's tokens and cost, success or failure)
     end
     RS->>RS: release claims
 
     RS->>DB: list_movements (with ranked evidence)
     RS-->>API: TickerReport
-    API->>API: apply filters (direction, driver, category, min_relevance), build counts
+    API->>API: apply filters (direction, driver, category, min_relevance), sort, build counts
     API-->>C: 200 TickerReport JSON
 ```
 
 On a repeat request for the same window every move is already `explained`, so the selection
-step finds nothing to do: no model or Exa calls, only a quick price check against yfinance.
+step finds nothing to do: no model, Exa or web search calls, only a quick price check
+against yfinance.
 
 ### `POST /tickers/{ticker}/refresh`
 
@@ -433,7 +446,7 @@ stops citing them, because other moves may still cite them.
 | Several moves to explain | A thread pool runs up to `EXPLAIN_CONCURRENCY` agents at once. |
 | Two requests for the same ticker at once | Moves are claimed in an in-process set; the second request skips claimed moves and shows them as `pending`. Separate server processes do not share claims. |
 | Rate limit, provider error, OpenRouter "credit held by in-flight requests" | `OpenRouterProvider` retries up to 4 attempts with exponential backoff, honouring `Retry-After`. |
-| A tool fails (Exa down, specialist times out) | The agent returns an error tool result to the model and the investigation continues. |
+| A tool fails (Exa or web search down, specialist times out) | The agent returns an error tool result to the model and the investigation continues. |
 | A pushed source fails | It is skipped; the move is explained without it. |
 | The agent never submits, or the model refuses | The move is marked `failed`; GET retries it until `MAX_EXPLAIN_ATTEMPTS`. |
 | Benchmark (SPY, sector ETF) unavailable | The move is recorded without that context. |

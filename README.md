@@ -181,9 +181,8 @@ question (by symbol or company name), or for questions about no ticker, a full-t
 over move summaries and evidence. The model then answers once, citing evidence labels from
 that context; citations that do not match stored evidence are dropped. Chat never starts an
 investigation: if a ticker is not stored or a move is not explained yet, the answer says so.
-A typical question costs about $0.01–0.03. Chat has its own model (`CHAT_PROVIDER`,
-`CHAT_MODEL`): an OpenAI model through OpenRouter by default, separate from the Claude
-model that investigates moves.
+A typical question costs about $0.01–0.03. Chat has its own model (`CHAT_MODEL`, an OpenAI
+model by default), separate from the Claude model that investigates moves.
 
 ### Saved chats
 
@@ -219,10 +218,10 @@ GET /tickers/NVDA
   ├─ PriceService ── yfinance, adjusted daily bars, cached by date range
   ├─ detect_moves ── |close-to-close change| ≥ MOVE_THRESHOLD_PCT
   └─ each unexplained move, largest first, a few in parallel:
-       ExplainerAgent ── tool loop on a ModelProvider (OpenRouter by default, or Anthropic)
+       ExplainerAgent ── tool loop on Claude via OpenRouter
          ├─ pushed:     market_context (stock vs SPY and its sector ETF that day)
-         ├─ searchable: search_news (Exa), consult_<specialist> (other models),
-         │              web_search (Anthropic's server tool, Anthropic provider only)
+         ├─ searchable: search_news (Exa, dated news), search_web (OpenRouter web search),
+         │              consult_<specialist> (other models)
          └─ submit_findings ─► checked and ranked in code ─► stored
 ```
 
@@ -240,16 +239,20 @@ For example, PDFs in a bucket would be a `DocumentStoreSource` offering
 like `s3://bucket/report.pdf#page=4`; register it in `signals/registry.py` and add it to
 `SIGNAL_SOURCES`.
 
-**Model providers** (`llm/`) sit behind one interface: start a conversation with tools, step
-it, return tool results. Each adapter keeps history in its own wire format, since providers
-need their assistant messages replayed unchanged. `openrouter` (default) reaches many models
-with one key and retries transient failures with backoff; `anthropic` adds Anthropic's refusal
-fallback and server-side web search. Another provider is one adapter plus a branch in
-`build_provider`.
+**Models** are all reached through OpenRouter, so one key covers Claude (investigations),
+OpenAI (chat and web search) and any other model a specialist names. The agent and chat use a
+small provider interface (`llm/`): start a conversation with tools, step it, return tool
+results. `OpenRouterProvider` implements it, replays assistant messages unchanged, turns on
+prompt caching for Claude models and retries transient failures with backoff. Another
+provider would be one adapter implementing the same interface.
+
+**News** comes from two tools the agent chooses between: `search_news` (Exa, which filters by
+publish date) and `search_web` (OpenRouter's web search tool, one search of five results per
+call, about $0.01, with no date filter).
 
 **Specialist models** (`specialists.yaml`) are other models the orchestrator consults, each a
-`consult_<name>` tool for the tickers or sectors it covers, with its own `provider` and
-`model` (on OpenRouter, any model it serves, including fine-tunes). One ships: a
+`consult_<name>` tool for the tickers or sectors it covers, with its own `model` (any model
+OpenRouter serves, including fine-tunes). One ships: a
 semiconductor analyst. Their answers are opinions, so they are labelled `model_analysis`,
 URLs they mention are never treated as sources, they cannot call tools, and a failing one
 does not stop the investigation.
@@ -280,16 +283,15 @@ Environment variables or `.env` (see `.env.example`):
 
 | Variable | Default |
 |---|---|
-| `LLM_PROVIDER` | `openrouter` (or `anthropic`) |
-| `OPENROUTER_API_KEY` / `ANTHROPIC_API_KEY` | for the chosen provider |
-| `EXA_API_KEY` | needed for news with OpenRouter |
-| `ORCHESTRATOR_MODEL` | `anthropic/claude-opus-5.5` (OpenRouter) or `claude-opus-5-5` (Anthropic) |
-| `ORCHESTRATOR_EFFORT` | `medium` |
-| `CHAT_PROVIDER` / `CHAT_MODEL` | `openrouter` / `openai/gpt-6.2-sol` |
+| `OPENROUTER_API_KEY` | required |
+| `EXA_API_KEY` | for the Exa news source; without it only web search finds news |
+| `ORCHESTRATOR_MODEL` / `ORCHESTRATOR_EFFORT` | `anthropic/claude-opus-5.5` / `medium` |
+| `CHAT_MODEL` | `openai/gpt-6.2-sol` |
+| `WEB_SEARCH_MODEL` / `WEB_SEARCH_MAX_RESULTS` | `openai/gpt-6.2-sol` / `5` |
 | `MOVE_THRESHOLD_PCT` | `2.0` |
 | `DEFAULT_LOOKBACK_DAYS` / `MAX_LOOKBACK_DAYS` | `90` / `730` |
 | `MAX_MOVES_EXPLAINED` / `EXPLAIN_CONCURRENCY` / `MAX_EXPLAIN_ATTEMPTS` | `10` / `3` / `3` |
-| `SIGNAL_SOURCES` | `market_context,exa,specialists` (`web_search` needs Anthropic) |
+| `SIGNAL_SOURCES` | `market_context,exa,web_search,specialists` |
 | `SPECIALISTS_FILE` / `DATABASE_PATH` | `specialists.yaml` / `data/stock_explainer.db` |
 
 ## Decisions and trade-offs
@@ -304,10 +306,15 @@ Environment variables or `.env` (see `.env.example`):
   locally, works with any tool-calling model, and every external service can be faked in
   tests. A signal source could later be wrapped as an MCP server without changing the core.
 * **Final answers through a tool call** (`submit_findings`, `submit_answer`) instead of a
-  provider-specific structured-output mode, so the same code works across providers; code
-  validates the arguments either way.
-* **Exa for news** because it filters by publish date, which matters for older moves
-  (NewsAPI's free tier only goes back a month).
+  model-specific structured-output mode, so the same code works with any tool-calling model;
+  code validates the arguments either way.
+* **Two news sources.** Exa filters by publish date, which matters for older moves
+  (NewsAPI's free tier only goes back a month); OpenRouter web search reaches the wider web
+  (company releases, regulators) but has no date filter. Each web search is capped at one
+  search and five results: without limits a single call searched seven times, read whole
+  pages and cost $0.17 instead of $0.01.
+* **OpenRouter for every model call:** one key and one bill, any model per role, and the
+  usage ledger can show dollars for every call because OpenRouter reports them.
 * **SQLite and synchronous code:** enough for one process; FastAPI runs sync handlers in a
   thread pool and the repository opens a connection per operation.
 

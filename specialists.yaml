@@ -2,9 +2,8 @@
 # Each becomes a `consult_<name>` tool, offered only for moves that match `applies_to`
 # (omit `applies_to` to offer it for every ticker).
 #
-# `provider` (openrouter | anthropic) and `model` default to the orchestrator's. Through
-# OpenRouter a specialist can be any model it serves, including your own fine-tunes; for
-# another host, add an adapter in stock_explainer/llm/ and name it here.
+# `model` is an OpenRouter model id and defaults to the orchestrator's. It can be any model
+# OpenRouter serves, including your own fine-tunes.
 
 - name: semis_analyst
   description: >-
