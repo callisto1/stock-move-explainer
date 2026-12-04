@@ -83,7 +83,8 @@ The response always has the same shape. Abridged:
 
 `status` is `explained`, `pending` (not explained yet: over the per-request cap, or the
 move is today's and the session may still be open) or `failed` (the error is in `error`;
-it is retried on the next request). Evidence `rank` 1 is
+it is retried on the next request). If re-explaining an already explained move fails, the
+previous explanation is kept and `error` says what went wrong. Evidence `rank` 1 is
 the most relevant. `source.type` is `news`, `market_data`, `document` or `model_analysis`.
 
 ### `POST /tickers/{ticker}/refresh`
@@ -193,7 +194,10 @@ Code then:
 SQLite (`DATABASE_PATH`, default `data/stock_explainer.db`): prices with the date range
 already fetched, moves, evidence items (unique by URI, shared across moves), the ranked links
 between them, and chat history. Today's bar is always fetched again, because the trading
-session may still be open.
+session may still be open; "today" is the New York date, whatever the server's timezone.
+New price segments overlap the cache by a week; if the overlapping adjusted closes differ
+(a split or dividend re-based the history), the ticker's whole range is fetched again so
+old and new prices are never mixed.
 
 ## Configuration
 
@@ -250,7 +254,13 @@ With the `anthropic` provider, calls use Anthropic's server-side refusal fallbac
 * Explanations come from a model reading search results. Each one cites its evidence and
   the ranking drops anything the model was not shown, but the reasoning itself can still be
   wrong. An evaluation set of moves with known causes is the next thing I would build.
-* No background jobs, authentication or rate limiting.
+* No background jobs, authentication or rate limiting. Two simultaneous requests for the same
+  ticker can explain the same move twice (no per-move lock).
+* A `pending` move does not say why (over the per-request cap, or today's move).
+* `category` and `min_relevance` filter the evidence inside each move; they do not remove
+  moves or change `counts`.
+* Specialist answers are stored only when the agent cites them; uncited consultations show
+  up only in `sources_consulted`.
 * A failed explanation is retried on every request for that window, so a persistent failure
   (e.g. no credits) costs one agent attempt per request. A retry budget per move would fix it.
 * One sector ETF per sector; no peer group (e.g. "the other chip stocks") yet.

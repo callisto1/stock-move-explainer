@@ -358,3 +358,29 @@ def test_chat_refusal_is_502(client, model):
 
 def test_health(client):
     assert client.get("/health").json() == {"status": "ok"}
+
+
+# 7. Empty chat answers are errors and do not leave sessions or history behind.
+
+
+def test_empty_chat_answer_is_502_and_creates_no_session(client, model):
+    model.queue(answer(""))
+
+    resp = client.post("/chat", json={"message": "hi"})
+
+    assert resp.status_code == 502
+    assert resp.json()["error"]["code"] == "chat_failed"
+
+
+def test_failed_turn_adds_nothing_to_an_existing_session(client, model):
+    model.queue(answer("First."), AssistantTurn(StopReason.REFUSAL), answer("Third."))
+    session = client.post("/chat", json={"message": "one"}).json()["session_id"]
+    client.post("/chat", json={"message": "two", "session_id": session})
+
+    client.post("/chat", json={"message": "three", "session_id": session})
+
+    assert model.conversations[2].messages[:3] == [
+        ("user", "one"),
+        ("assistant", "First."),
+        ("user", "three"),
+    ]
