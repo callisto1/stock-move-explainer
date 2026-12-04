@@ -1,0 +1,230 @@
+"""HTTP API."""
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, timedelta
+from typing import Annotated, Literal
+
+from fastapi import FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from stock_explainer.api.schemas import (
+    ChatRequest,
+    ChatResponse,
+    CitationOut,
+    ErrorResponse,
+    TickerReportOut,
+    report_out,
+)
+from stock_explainer.chat import ChatError, ChatService, ChatSessionNotFoundError
+from stock_explainer.config import DEFAULT_MODELS, Settings
+from stock_explainer.domain import Category, PrimaryDriver
+from stock_explainer.explainer.agent import ExplainerAgent
+from stock_explainer.llm import ModelProvider, build_provider
+from stock_explainer.prices import PriceService, TickerNotFoundError, YFinancePriceProvider
+from stock_explainer.reports import ReportService
+from stock_explainer.signals.registry import build_signal_sources
+from stock_explainer.storage import Repository
+from stock_explainer.tickers import InvalidTickerError, normalize_ticker
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Services:
+    settings: Settings
+    reports: ReportService
+    chat: ChatService
+    today: Callable[[], date] = date.today
+
+
+class ApiError(Exception):
+    def __init__(self, status_code: int, code: str, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+
+
+def build_services(settings: Settings) -> Services:
+    repository = Repository(settings.database_path)
+    prices = PriceService(repository, YFinancePriceProvider())
+
+    def make_provider(kind: str | None = None, model: str | None = None) -> ModelProvider:
+        kind = kind or settings.llm_provider
+        if model is None:
+            model = (
+                settings.resolved_orchestrator_model
+                if kind == settings.llm_provider
+                else DEFAULT_MODELS[kind]
+            )
+        return build_provider(
+            kind,
+            model,
+            settings.orchestrator_effort,
+            openrouter_api_key=settings.openrouter_api_key,
+            anthropic_api_key=settings.anthropic_api_key,
+        )
+
+    orchestrator = make_provider()
+    explainer = ExplainerAgent(
+        provider=orchestrator,
+        max_turns=settings.max_agent_turns,
+        sources=build_signal_sources(settings, make_provider),
+    )
+    reports = ReportService(settings, repository, prices, explainer)
+    chat = ChatService(settings, orchestrator, repository, reports)
+    return Services(settings=settings, reports=reports, chat=chat)
+
+
+def _error(status_code: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code, content={"error": {"code": code, "message": message}}
+    )
+
+
+def create_app(services: Services | None = None) -> FastAPI:
+    services = services or build_services(Settings())
+    settings = services.settings
+    today = services.today
+
+    app = FastAPI(
+        title="Stock Move Explainer",
+        description="Explains large daily stock moves with ranked evidence from pluggable signals.",
+        version="0.1.0",
+        responses={
+            400: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+            502: {"model": ErrorResponse},
+        },
+    )
+
+    @app.exception_handler(ApiError)
+    async def handle_api_error(request: Request, error: ApiError):
+        return _error(error.status_code, error.code, error.message)
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(request: Request, error: RequestValidationError):
+        details = "; ".join(
+            f"{'.'.join(str(p) for p in e['loc'] if p not in ('query', 'body'))}: {e['msg']}"
+            for e in error.errors()
+        )
+        return _error(422, "invalid_request", details)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_error(request: Request, error: StarletteHTTPException):
+        return _error(error.status_code, "http_error", str(error.detail))
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(request: Request, error: Exception):
+        logger.exception("Unhandled error")
+        return _error(500, "internal_error", "Something went wrong on our side.")
+
+    def resolve_window(
+        lookback_days: int | None, start: date | None, end: date | None
+    ) -> tuple[date, date]:
+        if lookback_days is not None and start is not None:
+            raise ApiError(422, "invalid_request", "Use either lookback_days or start, not both.")
+        end = min(end or today(), today())
+        if start is None:
+            start = end - timedelta(days=lookback_days or settings.default_lookback_days)
+        if start > end:
+            raise ApiError(422, "invalid_request", "start must not be after end.")
+        if (end - start).days > settings.max_lookback_days:
+            raise ApiError(
+                422,
+                "invalid_request",
+                f"The window may be at most {settings.max_lookback_days} days.",
+            )
+        return start, end
+
+    def parse_ticker(raw: str) -> str:
+        try:
+            return normalize_ticker(raw)
+        except InvalidTickerError as error:
+            raise ApiError(400, "invalid_ticker", str(error)) from error
+
+    def run_report(build, ticker: str, start: date, end: date):
+        try:
+            return build(ticker, start, end)
+        except TickerNotFoundError as error:
+            raise ApiError(404, "ticker_not_found", str(error)) from error
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/tickers/{ticker}", response_model=TickerReportOut)
+    def get_ticker_report(
+        ticker: str,
+        lookback_days: Annotated[
+            int | None, Query(gt=0, description="Days back from `end`. Default from settings.")
+        ] = None,
+        start: Annotated[
+            date | None, Query(description="Window start (instead of lookback).")
+        ] = None,
+        end: Annotated[date | None, Query(description="Window end. Default today.")] = None,
+        direction: Annotated[Literal["up", "down", "all"], Query()] = "all",
+        driver: Annotated[
+            PrimaryDriver | None, Query(description="Only moves with this primary driver.")
+        ] = None,
+        category: Annotated[
+            Category | None, Query(description="Only evidence in this category.")
+        ] = None,
+        min_relevance: Annotated[float, Query(ge=0, le=1)] = 0.0,
+        include_prices: bool = True,
+    ) -> TickerReportOut:
+        """Prices, large moves and their ranked explanations for a ticker. Moves without an
+        explanation are explained on the way (largest first, capped per request) and cached."""
+        symbol = parse_ticker(ticker)
+        window_start, window_end = resolve_window(lookback_days, start, end)
+        report = run_report(services.reports.build_report, symbol, window_start, window_end)
+        return report_out(report, direction, driver, category, min_relevance, include_prices)
+
+    @app.post("/tickers/{ticker}/refresh", response_model=TickerReportOut)
+    def refresh_ticker_report(
+        ticker: str,
+        lookback_days: Annotated[int | None, Query(gt=0)] = None,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> TickerReportOut:
+        """Re-explains moves in the window, replacing stored explanations."""
+        symbol = parse_ticker(ticker)
+        window_start, window_end = resolve_window(lookback_days, start, end)
+        report = run_report(services.reports.refresh, symbol, window_start, window_end)
+        return report_out(report, "all", None, None, 0.0, include_prices=False)
+
+    @app.post("/chat", response_model=ChatResponse)
+    def chat(request: ChatRequest) -> ChatResponse:
+        """Ask questions about moves and their explanations. Pass back `session_id` to
+        continue a conversation."""
+        if request.ticker is not None:
+            parse_ticker(request.ticker)
+        try:
+            answer = services.chat.ask(request.message, request.session_id, request.ticker)
+        except ChatSessionNotFoundError as error:
+            raise ApiError(404, "chat_session_not_found", f"Unknown session '{error}'") from error
+        except ChatError as error:
+            raise ApiError(502, "chat_failed", str(error)) from error
+        return ChatResponse(
+            session_id=answer.session_id,
+            answer=answer.answer,
+            citations=[
+                CitationOut(
+                    ticker=c.ticker,
+                    date=c.date,
+                    rank=c.rank,
+                    category=c.category,
+                    title=c.title,
+                    uri=c.uri,
+                    source_type=c.source_type,
+                )
+                for c in answer.citations
+            ],
+        )
+
+    return app

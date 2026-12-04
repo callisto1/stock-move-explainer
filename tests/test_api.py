@@ -1,0 +1,360 @@
+"""API tests through FastAPI's TestClient, with fake prices, agent and Claude client."""
+
+from datetime import date
+
+import pytest
+from fastapi.testclient import TestClient
+
+from stock_explainer.api.app import Services, create_app
+from stock_explainer.chat import ChatService
+from stock_explainer.config import Settings
+from stock_explainer.domain import (
+    Category,
+    CompanyProfile,
+    EvidenceItem,
+    Explanation,
+    PriceBar,
+    PrimaryDriver,
+    RankedEvidence,
+    SourceType,
+)
+from stock_explainer.llm import AssistantTurn, StopReason, ToolCall
+from stock_explainer.prices import PriceService
+from stock_explainer.reports import ReportService
+from stock_explainer.storage import Repository
+from tests.fakes import FakeExplainer, FakePriceProvider, FakeProvider
+
+TODAY = date(2026, 3, 13)
+CLOSES = {
+    2: 100.0,
+    3: 100.0,
+    4: 105.0,
+    5: 105.5,
+    6: 105.0,
+    9: 105.0,
+    10: 101.85,
+    11: 102.0,
+    12: 104.55,
+    13: 104.0,
+}
+
+NEWS = EvidenceItem(
+    SourceType.NEWS,
+    "exa",
+    "https://news/beat",
+    "NVIDIA beats estimates",
+    "2026-03-04",
+    "Revenue up 70%",
+)
+MARKET = EvidenceItem(SourceType.MARKET_DATA, "market_context", "market://NVDA/x", "vs market")
+ANALYSIS = EvidenceItem(SourceType.MODEL_ANALYSIS, "semis_analyst", "specialist://s", "view")
+
+
+def explanation() -> Explanation:
+    return Explanation(
+        summary="Earnings beat drove the rally.",
+        primary_driver=PrimaryDriver.COMPANY,
+        evidence=[
+            RankedEvidence(1, 0.92, Category.COMPANY, "Direct cause", NEWS),
+            RankedEvidence(2, 0.55, Category.MACRO, "Market was flat", MARKET),
+            RankedEvidence(3, 0.30, Category.INDUSTRY, "Specialist view", ANALYSIS),
+        ],
+        sources_consulted=["market_context", "exa", "specialist:semis_analyst"],
+    )
+
+
+@pytest.fixture
+def explainer():
+    fake = FakeExplainer()
+    fake.explanation = explanation()
+    return fake
+
+
+@pytest.fixture
+def model():
+    return FakeProvider()
+
+
+@pytest.fixture
+def client(tmp_path, explainer, model):
+    provider = FakePriceProvider()
+    provider.add(
+        "NVDA",
+        [PriceBar(date(2026, 3, d), c, c, c, c, 10) for d, c in CLOSES.items()],
+        CompanyProfile("NVDA", "NVIDIA", "Technology", "Semiconductors"),
+    )
+    settings = Settings(database_path=tmp_path / "api.db", default_lookback_days=30)
+    repo = Repository(settings.database_path)
+    prices = PriceService(repo, provider, today=lambda: TODAY)
+    reports = ReportService(settings, repo, prices, explainer)
+    chat = ChatService(settings, model, repo, reports, today=lambda: TODAY)
+    services = Services(settings=settings, reports=reports, chat=chat, today=lambda: TODAY)
+    return TestClient(create_app(services))
+
+
+# --- GET /tickers/{ticker} -------------------------------------------------------------
+
+
+def test_report_has_the_documented_shape(client):
+    body = client.get("/tickers/nvda", params={"start": "2026-03-02"}).json()
+
+    assert body["ticker"] == "NVDA"
+    assert body["window"] == {"start": "2026-03-02", "end": "2026-03-13"}
+    assert body["threshold_pct"] == 2.0
+    assert body["counts"] == {
+        "trading_days": 10,
+        "movements": 3,
+        "explained": 3,
+        "pending": 0,
+        "failed": 0,
+    }
+    first = body["movements"][0]
+    assert set(first) == {
+        "date",
+        "pct_change",
+        "direction",
+        "market_pct_change",
+        "sector_pct_change",
+        "status",
+        "explanation",
+        "error",
+    }
+    assert first["date"] == "2026-03-04" and first["direction"] == "up"
+    evidence = first["explanation"]["evidence"]
+    assert [e["rank"] for e in evidence] == [1, 2, 3]
+    assert evidence[0]["source"] == {
+        "type": "news",
+        "name": "exa",
+        "title": "NVIDIA beats estimates",
+        "uri": "https://news/beat",
+        "published_at": "2026-03-04",
+        "excerpt": "Revenue up 70%",
+    }
+    assert evidence[2]["source"]["type"] == "model_analysis"
+
+
+def test_default_window_is_the_configured_lookback(client):
+    body = client.get("/tickers/NVDA").json()
+
+    assert body["window"] == {"start": "2026-02-11", "end": "2026-03-13"}
+
+
+def test_lookback_days_sets_the_window(client):
+    body = client.get("/tickers/NVDA", params={"lookback_days": 3}).json()
+
+    assert body["window"] == {"start": "2026-03-10", "end": "2026-03-13"}
+    assert [m["date"] for m in body["movements"]] == ["2026-03-10", "2026-03-12"]
+
+
+def test_direction_filter(client):
+    body = client.get("/tickers/NVDA", params={"start": "2026-03-02", "direction": "down"}).json()
+
+    assert [m["date"] for m in body["movements"]] == ["2026-03-10"]
+    assert body["counts"]["movements"] == 1
+
+
+def test_category_and_relevance_filters_apply_to_evidence(client):
+    body = client.get(
+        "/tickers/NVDA", params={"start": "2026-03-02", "category": "macro", "min_relevance": 0.5}
+    ).json()
+
+    evidence = body["movements"][0]["explanation"]["evidence"]
+    assert [(e["rank"], e["category"]) for e in evidence] == [(2, "macro")]
+
+
+def test_driver_filter_applies_to_moves(client):
+    body = client.get("/tickers/NVDA", params={"start": "2026-03-02", "driver": "macro"}).json()
+
+    assert body["movements"] == []
+
+
+def test_prices_can_be_left_out(client):
+    body = client.get("/tickers/NVDA", params={"include_prices": "false"}).json()
+
+    assert body["prices"] == []
+    assert body["counts"]["trading_days"] > 0
+
+
+def test_unknown_ticker_is_404_with_error_shape(client):
+    resp = client.get("/tickers/ZZZZ")
+
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "ticker_not_found"
+
+
+def test_invalid_ticker_is_400(client):
+    resp = client.get("/tickers/not a ticker!")
+
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "invalid_ticker"
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"lookback_days": 5, "start": "2026-03-01"},
+        {"start": "2026-03-10", "end": "2026-03-01"},
+        {"lookback_days": 5000},
+        {"lookback_days": 0},
+        {"direction": "sideways"},
+        {"min_relevance": 2},
+        {"start": "yesterday"},
+    ],
+)
+def test_bad_query_parameters_are_422_with_error_shape(client, params):
+    resp = client.get("/tickers/NVDA", params=params)
+
+    assert resp.status_code == 422
+    assert resp.json()["error"]["code"] == "invalid_request"
+
+
+def test_threshold_is_not_an_api_parameter(client):
+    body = client.get("/tickers/NVDA", params={"start": "2026-03-02", "threshold": 0.1}).json()
+
+    assert body["threshold_pct"] == 2.0
+    assert body["counts"]["movements"] == 3
+
+
+def test_refresh_re_explains(client, explainer):
+    client.get("/tickers/NVDA", params={"start": "2026-03-04", "end": "2026-03-04"})
+
+    resp = client.post("/tickers/NVDA/refresh", params={"start": "2026-03-04", "end": "2026-03-04"})
+
+    assert resp.status_code == 200
+    assert len(explainer.contexts) == 2
+
+
+# --- POST /chat ------------------------------------------------------------------------
+
+
+def answer(answer_text: str, citations=()) -> AssistantTurn:
+    arguments = {"answer": answer_text, "citations": list(citations)}
+    return AssistantTurn(
+        StopReason.TOOL_USE, tool_calls=[ToolCall("a", "submit_answer", arguments)]
+    )
+
+
+def lookup(name: str, arguments: dict) -> AssistantTurn:
+    return AssistantTurn(StopReason.TOOL_USE, tool_calls=[ToolCall("t1", name, arguments)])
+
+
+def tool_results_seen(model, step: int):
+    role, results = model.snapshots[step][-1]
+    assert role == "tool_results"
+    return results
+
+
+def test_chat_answers_from_stored_data_with_verified_citations(client, model):
+    client.get("/tickers/NVDA", params={"start": "2026-03-02"})
+    model.queue(
+        lookup("get_movement", {"ticker": "NVDA", "date": "2026-03-04"}),
+        answer(
+            "NVDA rose 5% on an earnings beat.",
+            [
+                {"ticker": "NVDA", "date": "2026-03-04", "evidence_uri": "https://news/beat"},
+                {"ticker": "NVDA", "date": "2026-03-04", "evidence_uri": "https://invented"},
+            ],
+        ),
+    )
+
+    body = client.post("/chat", json={"message": "Why did NVDA jump on March 4th?"}).json()
+
+    assert body["answer"] == "NVDA rose 5% on an earnings beat."
+    assert body["citations"] == [
+        {
+            "ticker": "NVDA",
+            "date": "2026-03-04",
+            "rank": 1,
+            "category": "company",
+            "title": "NVIDIA beats estimates",
+            "uri": "https://news/beat",
+            "source_type": "news",
+        }
+    ]
+    [result] = tool_results_seen(model, 1)
+    assert "Earnings beat drove the rally" in result.content
+
+
+def test_chat_offers_lookup_tools_and_submit_answer(client, model):
+    model.queue(answer("Hi."))
+
+    client.post("/chat", json={"message": "Hello"})
+
+    names = [t.name for t in model.conversations[0].tools]
+    assert names == [
+        "list_movements",
+        "get_movement",
+        "get_prices",
+        "analyze_ticker",
+        "submit_answer",
+    ]
+
+
+def test_plain_text_reply_is_an_answer_without_citations(client, model):
+    model.queue(AssistantTurn(StopReason.END, text="Just text."))
+
+    body = client.post("/chat", json={"message": "Hello"}).json()
+
+    assert body["answer"] == "Just text."
+    assert body["citations"] == []
+
+
+def test_chat_session_continues_with_history(client, model):
+    model.queue(answer("First."), answer("Second."))
+
+    first = client.post("/chat", json={"message": "Hello"}).json()
+    second = client.post(
+        "/chat", json={"message": "And?", "session_id": first["session_id"]}
+    ).json()
+
+    assert second["session_id"] == first["session_id"]
+    assert model.conversations[1].messages[:3] == [
+        ("user", "Hello"),
+        ("assistant", "First."),
+        ("user", "And?"),
+    ]
+
+
+def test_chat_can_trigger_an_analysis(client, model, explainer):
+    model.queue(lookup("analyze_ticker", {"ticker": "nvda", "lookback_days": 30}), answer("Done."))
+
+    client.post("/chat", json={"message": "Analyse NVDA"})
+
+    assert len(explainer.contexts) == 3
+
+
+def test_chat_tool_errors_are_returned_to_the_model(client, model):
+    model.queue(
+        lookup("get_prices", {"ticker": "NVDA", "start_date": "bad", "end_date": "2026-03-01"}),
+        answer("Sorry."),
+    )
+
+    resp = client.post("/chat", json={"message": "prices?"})
+
+    assert resp.status_code == 200
+    [result] = tool_results_seen(model, 1)
+    assert result.is_error
+
+
+def test_unknown_chat_session_is_404(client):
+    resp = client.post("/chat", json={"message": "hi", "session_id": "nope"})
+
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "chat_session_not_found"
+
+
+def test_empty_chat_message_is_422(client):
+    assert client.post("/chat", json={"message": ""}).status_code == 422
+
+
+def test_chat_refusal_is_502(client, model):
+    model.queue(AssistantTurn(StopReason.REFUSAL))
+
+    resp = client.post("/chat", json={"message": "hi"})
+
+    assert resp.status_code == 502
+    assert resp.json()["error"]["code"] == "chat_failed"
+
+
+def test_health(client):
+    assert client.get("/health").json() == {"status": "ok"}
