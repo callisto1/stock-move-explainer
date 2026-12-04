@@ -286,13 +286,16 @@ Environment variables or `.env` (see `.env.example`):
 | `OPENROUTER_API_KEY` | required |
 | `EXA_API_KEY` | for the Exa news source; without it only web search finds news |
 | `ORCHESTRATOR_MODEL` / `ORCHESTRATOR_EFFORT` | `anthropic/claude-opus-5.5` / `medium` |
+| `MAX_AGENT_TURNS` | `12` model turns per investigation before it is marked failed |
 | `CHAT_MODEL` | `openai/gpt-6.2-sol` |
 | `WEB_SEARCH_MODEL` / `WEB_SEARCH_MAX_RESULTS` | `openai/gpt-6.2-sol` / `5` |
+| `EXA_RESULTS_PER_QUERY` | `6` |
 | `MOVE_THRESHOLD_PCT` | `2.0` |
 | `DEFAULT_LOOKBACK_DAYS` / `MAX_LOOKBACK_DAYS` | `90` / `730` |
 | `MAX_MOVES_EXPLAINED` / `EXPLAIN_CONCURRENCY` / `MAX_EXPLAIN_ATTEMPTS` | `10` / `3` / `3` |
 | `SIGNAL_SOURCES` | `market_context,exa,web_search,specialists` |
-| `SPECIALISTS_FILE` / `DATABASE_PATH` | `specialists.yaml` / `data/stock_explainer.db` |
+| `SPECIALISTS_FILE` / `SPECIALIST_TIMEOUT_SECONDS` | `specialists.yaml` / `90` |
+| `DATABASE_PATH` | `data/stock_explainer.db` |
 
 ## Decisions and trade-offs
 
