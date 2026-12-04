@@ -259,3 +259,93 @@ def test_openrouter_provider_needs_a_key():
 def test_unknown_provider_is_rejected():
     with pytest.raises(ValueError, match="Unknown model provider"):
         build_provider("carrier-pigeon", "m", "low")
+
+
+# --- OpenRouter retries ----------------------------------------------------------------
+
+
+def retrying_openrouter(stub: OpenRouterStub, sleeps: list) -> OpenRouterProvider:
+    return OpenRouterProvider(
+        "or-key",
+        "m",
+        http_client=httpx.Client(transport=httpx.MockTransport(stub)),
+        sleep=sleeps.append,
+    )
+
+
+IN_FLIGHT = (
+    402,
+    {
+        "error": {
+            "code": 402,
+            "message": "This request would exceed your available "
+            "credits given your current in-flight requests. Retry after ...",
+        }
+    },
+)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        IN_FLIGHT,
+        (429, {"error": {"code": 429, "message": "Rate limited"}}),
+        (502, {"error": {"code": 502, "message": "Provider error"}}),
+    ],
+)
+def test_openrouter_retries_transient_failures(failure):
+    sleeps = []
+    stub = OpenRouterStub(failure, completion({"role": "assistant", "content": "ok"}, "stop"))
+
+    turn = retrying_openrouter(stub, sleeps).start("s", [("user", "u")], []).step()
+
+    assert turn.text == "ok"
+    assert len(stub.requests) == 2 and len(sleeps) == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        (401, {"error": {"code": 401, "message": "Bad key"}}),
+        (402, {"error": {"code": 402, "message": "Insufficient credits"}}),
+        (400, {"error": {"code": 400, "message": "Bad request"}}),
+    ],
+)
+def test_openrouter_does_not_retry_permanent_failures(failure):
+    sleeps = []
+    stub = OpenRouterStub(failure)
+
+    with pytest.raises(ModelError):
+        retrying_openrouter(stub, sleeps).start("s", [("user", "u")], []).step()
+
+    assert len(stub.requests) == 1 and sleeps == []
+
+
+def test_openrouter_gives_up_after_max_attempts_with_backoff():
+    sleeps = []
+    stub = OpenRouterStub(*[IN_FLIGHT] * 4)
+
+    with pytest.raises(ModelError, match="402"):
+        retrying_openrouter(stub, sleeps).start("s", [("user", "u")], []).step()
+
+    assert len(stub.requests) == 4
+    assert sleeps == sorted(sleeps) and len(sleeps) == 3
+
+
+def test_openrouter_honours_retry_after():
+    class RetryAfterStub(OpenRouterStub):
+        def __call__(self, request):
+            response = super().__call__(request)
+            if response.status_code == 429:
+                response.headers["Retry-After"] = "7"
+            return response
+
+    sleeps = []
+    stub = RetryAfterStub(
+        (429, {"error": {"message": "slow down"}}),
+        completion({"role": "assistant", "content": "ok"}, "stop"),
+    )
+
+    retrying_openrouter(stub, sleeps).start("s", [("user", "u")], []).step()
+
+    assert sleeps == [7.0]

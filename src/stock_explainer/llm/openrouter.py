@@ -3,6 +3,8 @@ including Claude, through one key."""
 
 import json
 import re
+import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -18,7 +20,13 @@ from stock_explainer.llm.base import (
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 APP_TITLE = "Stock Move Explainer"
-MAX_OUTPUT_TOKENS = 16000
+# Per-step output cap. OpenRouter reserves credit for every in-flight request based on
+# this, so a lower cap lets parallel agents run on a small balance.
+MAX_OUTPUT_TOKENS = 8000
+MAX_ATTEMPTS = 4
+BACKOFF_BASE_SECONDS = 2.0
+MAX_BACKOFF_SECONDS = 30.0
+RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 524, 529}
 
 _STOP_REASONS = {
     "stop": StopReason.END,
@@ -102,11 +110,13 @@ class OpenRouterProvider:
         effort: str = "medium",
         http_client: httpx.Client | None = None,
         timeout_seconds: float = 300.0,
+        sleep: Callable[[float], None] = time.sleep,
     ):
         self._api_key = api_key
         self.model = model
         self._effort = effort
         self._http = http_client or httpx.Client(timeout=timeout_seconds)
+        self._sleep = sleep
 
     def start(self, system, messages, tools, server_tools=None) -> OpenRouterConversation:
         if server_tools:
@@ -123,28 +133,42 @@ class OpenRouterProvider:
             "reasoning": {"effort": self._effort},
             **body,
         }
-        try:
-            response = self._http.post(
-                OPENROUTER_URL,
-                json=payload,
-                headers={
-                    "Authorization": f"Bearer {self._api_key}",
-                    "X-OpenRouter-Title": APP_TITLE,
-                },
-                **({"timeout": timeout_seconds} if timeout_seconds else {}),
-            )
-        except httpx.HTTPError as error:
-            raise ModelError(f"Could not reach OpenRouter: {error}") from error
-        if response.status_code != 200:
-            raise ModelError(
-                f"OpenRouter returned HTTP {response.status_code}: {_error_message(response)}"
-            )
+        response = self._post_with_retries(payload, timeout_seconds)
         data = response.json()
         if "error" in data:  # errors can also arrive with a 200
             raise ModelError(f"OpenRouter error: {data['error'].get('message', data['error'])}")
         if not data.get("choices"):
             raise ModelError("OpenRouter returned no choices")
         return data
+
+    def _post_with_retries(
+        self, payload: dict[str, Any], timeout_seconds: float | None
+    ) -> httpx.Response:
+        """Retries transient failures (rate limits, provider errors, and credit held by
+        other in-flight requests) with exponential backoff, honouring Retry-After."""
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                response = self._http.post(
+                    OPENROUTER_URL,
+                    json=payload,
+                    headers={
+                        "Authorization": f"Bearer {self._api_key}",
+                        "X-OpenRouter-Title": APP_TITLE,
+                    },
+                    **({"timeout": timeout_seconds} if timeout_seconds else {}),
+                )
+            except httpx.HTTPError as error:
+                if attempt == MAX_ATTEMPTS:
+                    raise ModelError(f"Could not reach OpenRouter: {error}") from error
+                self._sleep(_backoff(attempt, None))
+                continue
+            if response.status_code == 200:
+                return response
+            message = _error_message(response)
+            if attempt == MAX_ATTEMPTS or not _is_transient(response.status_code, message):
+                raise ModelError(f"OpenRouter returned HTTP {response.status_code}: {message}")
+            self._sleep(_backoff(attempt, response.headers.get("Retry-After")))
+        raise AssertionError("unreachable")
 
     def complete_json(self, system, user, schema, timeout_seconds) -> dict[str, Any]:
         data = self.post(
@@ -166,6 +190,23 @@ class OpenRouterProvider:
         if choice.get("finish_reason") == "length":
             raise ModelError("The model's answer was cut off")
         return _parse_json(choice["message"].get("content"))
+
+
+def _is_transient(status_code: int, message: str) -> bool:
+    if status_code in RETRYABLE_STATUSES:
+        return True
+    # 402 usually means "out of credits" (permanent), but OpenRouter also returns it when
+    # credit is only held by other requests still in flight.
+    return status_code == 402 and "in-flight" in message
+
+
+def _backoff(attempt: int, retry_after: str | None) -> float:
+    if retry_after:
+        try:
+            return min(float(retry_after), MAX_BACKOFF_SECONDS)
+        except ValueError:
+            pass
+    return min(BACKOFF_BASE_SECONDS * 2 ** (attempt - 1), MAX_BACKOFF_SECONDS)
 
 
 def _error_message(response: httpx.Response) -> str:
