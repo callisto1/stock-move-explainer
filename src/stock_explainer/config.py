@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     # Cost guard: at most this many unexplained moves are sent to the agent per request,
     # largest absolute change first.
     max_moves_explained: int = Field(default=10, ge=0)
+    # Failed explanations are retried by GET up to this many attempts; after that only
+    # POST /refresh tries again, so a persistent failure does not cost money on every request.
+    max_explain_attempts: int = Field(default=3, gt=0)
     # Moves explained in parallel. Lower it if the model provider rate-limits you.
     explain_concurrency: int = Field(default=3, gt=0, le=16)
 

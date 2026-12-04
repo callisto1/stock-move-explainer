@@ -126,6 +126,7 @@ class Movement:
     status: MovementStatus
     explanation: Explanation | None = None
     error: str | None = None
+    failed_attempts: int = 0
 
     @property
     def direction(self) -> Direction:

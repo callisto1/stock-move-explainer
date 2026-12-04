@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS movements (
     primary_driver TEXT,
     sources_consulted TEXT,
     error TEXT,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
     explained_at TEXT,
     UNIQUE (ticker, date)
 );
@@ -113,6 +114,16 @@ class Repository:
         Path(self._database_path).parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA)
+            self._migrate(conn)
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Brings databases created by earlier versions up to the current schema."""
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(movements)")}
+        if "failed_attempts" not in columns:
+            conn.execute(
+                "ALTER TABLE movements ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0"
+            )
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -278,7 +289,8 @@ class Repository:
                 )
             conn.execute(
                 "UPDATE movements SET status = ?, summary = ?, primary_driver = ?, "
-                "sources_consulted = ?, error = NULL, explained_at = ? WHERE id = ?",
+                "sources_consulted = ?, error = NULL, failed_attempts = 0, explained_at = ? "
+                "WHERE id = ?",
                 (
                     MovementStatus.EXPLAINED.value,
                     explanation.summary,
@@ -295,7 +307,7 @@ class Repository:
             # A failed re-explanation keeps the previous explanation; only the error is new.
             conn.execute(
                 "UPDATE movements SET status = CASE WHEN status = ? THEN status ELSE ? END, "
-                "error = ? WHERE id = ?",
+                "error = ?, failed_attempts = failed_attempts + 1 WHERE id = ?",
                 (MovementStatus.EXPLAINED.value, MovementStatus.FAILED.value, error, movement_id),
             )
 
@@ -350,6 +362,7 @@ class Repository:
             status=status,
             explanation=explanation,
             error=row["error"],
+            failed_attempts=row["failed_attempts"],
         )
 
     # --- chat ------------------------------------------------------------------

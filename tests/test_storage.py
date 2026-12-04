@@ -150,3 +150,25 @@ def test_chat_messages_round_trip_in_order(repo):
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": [{"t": 1}]},
     ]
+
+
+def test_database_from_an_earlier_version_gains_new_columns(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE movements (id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, "
+            "date TEXT NOT NULL, pct_change REAL NOT NULL, market_pct_change REAL, "
+            "sector_pct_change REAL, threshold_pct REAL NOT NULL, status TEXT NOT NULL, "
+            "summary TEXT, primary_driver TEXT, sources_consulted TEXT, error TEXT, "
+            "explained_at TEXT, UNIQUE (ticker, date))"
+        )
+        conn.execute(
+            "INSERT INTO movements (ticker, date, pct_change, threshold_pct, status) "
+            "VALUES ('NVDA', '2026-03-03', 4.2, 2.0, 'pending')"
+        )
+
+    repo = Repository(path)
+
+    assert repo.get_movement("NVDA", date(2026, 3, 3)).failed_attempts == 0
